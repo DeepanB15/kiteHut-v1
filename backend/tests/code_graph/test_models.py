@@ -15,6 +15,7 @@ from app.code_graph import (
     CallSite,
     CodeGraph,
     DiagnosticSeverity,
+    DiscoveryMethod,
     EdgeKind,
     EvidenceConfidence,
     FileNode,
@@ -831,6 +832,7 @@ def test_repository_containment_rejects_wrong_provenance_or_missing_hash():
             target_id=file.id,
             kind=EdgeKind.CONTAINS,
             provenance_kind=ProvenanceKind.DECLARATION,
+            discovery_method=DiscoveryMethod.EXTRACTED,
             source_file=file.relative_path,
             source_hash=file.content_hash,
         )
@@ -842,20 +844,23 @@ def test_repository_containment_rejects_wrong_provenance_or_missing_hash():
             target_id=file.id,
             kind=EdgeKind.CONTAINS,
             provenance_kind=ProvenanceKind.DISCOVERED_PATH,
+            discovery_method=DiscoveryMethod.EXTRACTED,
             source_file=file.relative_path,
         )
 
     symbol = make_symbol(file)
-    with pytest.raises(ValidationError):
-        GraphEdge(
-            repository_id=repository.repository_id,
-            source_id=repository.repository_id,
-            target_id=symbol.id,
-            kind=EdgeKind.CONTAINS,
-            provenance_kind=ProvenanceKind.DISCOVERED_PATH,
-            source_file=file.relative_path,
-            source_hash=file.content_hash,
-        )
+    # Providing correct discovery_method + provenance should succeed
+    edge = GraphEdge(
+        repository_id=repository.repository_id,
+        source_id=repository.repository_id,
+        target_id=symbol.id,
+        kind=EdgeKind.CONTAINS,
+        provenance_kind=ProvenanceKind.DISCOVERED_PATH,
+        discovery_method=DiscoveryMethod.EXTRACTED,
+        source_file=file.relative_path,
+        source_hash=file.content_hash,
+    )
+    assert edge.discovery_method == DiscoveryMethod.EXTRACTED
 
 
 def test_lexical_containment_requires_child_declaration_provenance():

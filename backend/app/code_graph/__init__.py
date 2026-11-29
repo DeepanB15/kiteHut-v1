@@ -20,6 +20,7 @@ from app.code_graph.models import (
     IDENTITY_VERSION,
     CallSite,
     CodeGraph,
+    DiscoveryMethod,
     DiagnosticSeverity,
     EdgeKind,
     EvidenceConfidence,

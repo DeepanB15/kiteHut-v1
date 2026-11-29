@@ -15,9 +15,11 @@ from app.code_graph.builder import CodeGraphBuilder
 from app.code_graph.discovery import RepositoryScanner
 from app.code_graph.models import (
     CODE_GRAPH_SCHEMA_VERSION,
+    EdgeKind,
     GraphBuildStatus,
     GraphEdge,
     GraphValidationResult,
+    ProvenanceKind,
 )
 
 
@@ -184,3 +186,138 @@ def test_edges_reference_extant_endpoints(tmp_path: Path) -> None:
         assert isinstance(edge, GraphEdge)
         assert edge.source_id in node_ids
         assert edge.target_id in node_ids
+
+
+# -------------------------------------------------- recursive call edges ----
+
+
+def _calls_edges(graph) -> list:
+    return [edge for edge in graph.edges if edge.kind == EdgeKind.CALLS]
+
+
+def test_recursive_self_method_call_builds(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "walker.py",
+        "class Walker:\n"
+        "    def step(self, node):\n"
+        "        if node is None:\n"
+        "            return 0\n"
+        "        return 1 + self.step(node.left)\n",
+    )
+
+    result = _build(tmp_path)
+
+    assert result.status == GraphBuildStatus.COMPLETE
+    assert result.errors == []
+    assert result.graph is not None
+
+    recursive = _calls_edges(result.graph)
+    assert len(recursive) == 1
+    edge = recursive[0]
+    assert edge.source_id == edge.target_id
+    assert edge.provenance_kind == ProvenanceKind.CALL_SITE
+    assert edge.start_line == 5
+    assert edge.start_column is not None and edge.end_column is not None
+    assert edge.source_file == "walker.py"
+    assert edge.metadata == {"callee": "step", "via": "self_method"}
+
+    symbol = next(s for s in result.graph.symbols if s.name == "step")
+    assert edge.source_id == symbol.id
+    assert symbol.start_line <= edge.start_line <= symbol.end_line
+
+
+def test_two_recursive_call_sites_yield_distinct_edges(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "walker.py",
+        "class Walker:\n"
+        "    def step(self, node):\n"
+        "        if node is None:\n"
+        "            return 0\n"
+        "        return 1 + self.step(node.left) + self.step(node.right)\n",
+    )
+
+    result = _build(tmp_path)
+
+    assert result.status == GraphBuildStatus.COMPLETE
+    assert result.graph is not None
+
+    recursive = _calls_edges(result.graph)
+    assert len(recursive) == 2
+    assert all(edge.source_id == edge.target_id for edge in recursive)
+    assert len({edge.id for edge in recursive}) == 2
+
+    positions = {
+        (edge.start_line, edge.start_column, edge.end_line, edge.end_column)
+        for edge in recursive
+    }
+    assert len(positions) == 2
+
+
+def test_bare_name_recursion_is_reported_as_unresolved(tmp_path: Path) -> None:
+    # Current resolver behaviour: a bare self-name call has no CALLS edge and
+    # is surfaced as an unresolved call.  Recorded here so the omission is
+    # explicit rather than silent; changing it needs a separate task.
+    _write(
+        tmp_path,
+        "mod.py",
+        "def fact(n):\n"
+        "    if n <= 1:\n"
+        "        return 1\n"
+        "    return n * fact(n - 1)\n",
+    )
+
+    result = _build(tmp_path)
+
+    assert result.status == GraphBuildStatus.COMPLETE
+    assert result.graph is not None
+    assert _calls_edges(result.graph) == []
+    assert any(
+        diagnostic.code == "call_unresolved_no_target"
+        and diagnostic.relative_path == "mod.py"
+        and diagnostic.line == 4
+        for diagnostic in result.unresolved_calls
+    )
+
+
+def test_invalid_structural_self_edge_still_fails_build(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _populate_sample(tmp_path)
+    builder = CodeGraphBuilder(tmp_path, scanner=RepositoryScanner(tmp_path))
+    inner = builder.relationship_extractor
+
+    class _InjectInvalidSelfEdge:
+        def extract(self, source_files, declarations, repository_id):
+            extracted = inner.extract(source_files, declarations, repository_id)
+            base = next(
+                item for item in extracted.edges if item.kind == EdgeKind.DEFINES
+            )
+            # A structural self-edge: a file cannot DEFINE itself.  It is a
+            # well-formed edge (deterministic ID, valid provenance) so only the
+            # validation pass can reject it.
+            extracted.edges.append(
+                GraphEdge(
+                    repository_id=base.repository_id,
+                    source_id=base.source_id,
+                    target_id=base.source_id,
+                    kind=EdgeKind.DEFINES,
+                    provenance_kind=ProvenanceKind.DECLARATION,
+                    source_file=base.source_file,
+                    start_line=base.start_line,
+                    end_line=base.end_line,
+                    source_hash=base.source_hash,
+                )
+            )
+            return extracted
+
+    builder.relationship_extractor = _InjectInvalidSelfEdge()
+
+    result = builder.build()
+
+    assert result.status == GraphBuildStatus.FAILED
+    assert result.graph is None
+    error_codes = [error.code for error in result.errors]
+    assert "graph_validation_failed" in error_codes
+    assert "self_referencing_edge" in error_codes

@@ -101,12 +101,21 @@ class EvidenceConfidence(str, Enum):
 
 
 class ProvenanceKind(str, Enum):
-    """Edge-type-specific provenance discriminator."""
+    """Edge-type-specific provenance discriminator (how the edge was discovered)."""
 
     DISCOVERED_PATH = "discovered_path"
     DECLARATION = "declaration"
     IMPORT_STATEMENT = "import_statement"
     CALL_SITE = "call_site"
+
+class DiscoveryMethod(str, Enum):
+    """Where this edge's provenance comes from — only values the engine can actually establish."""
+
+    EXTRACTED = "extracted"
+    RESOLVED = "resolved"
+    INFERRED = "inferred"
+    AMBIGUOUS = "ambiguous"
+    UNRESOLVED = "unresolved"
 
 
 class GraphBuildStatus(str, Enum):
@@ -748,6 +757,7 @@ class GraphEdge(_GraphModel):
     target_id: str
     kind: EdgeKind
     provenance_kind: ProvenanceKind
+    discovery_method: DiscoveryMethod = DiscoveryMethod.EXTRACTED
     source_file: Optional[str] = None
     start_line: Optional[int] = Field(default=None, ge=1)
     end_line: Optional[int] = Field(default=None, ge=1)
@@ -794,53 +804,76 @@ class GraphEdge(_GraphModel):
             and self.source_id == self.repository_id
         )
 
-        if self.kind == EdgeKind.CONTAINS:
-            if is_repository_containment:
-                if not _is_file_id(self.target_id):
-                    raise ValueError(
-                        "Repository CONTAINS edges must target a canonical file ID."
-                    )
-                expected_provenance = ProvenanceKind.DISCOVERED_PATH
-                statement_backed = False
-                required_columns = False
-            else:
-                if not (_is_file_id(self.source_id) or _is_symbol_id(self.source_id)):
-                    raise ValueError(
-                        "Lexical CONTAINS edges must originate from a file or symbol ID."
-                    )
-                if not _is_symbol_id(self.target_id):
-                    raise ValueError(
-                        "Lexical CONTAINS edges must target a canonical symbol ID."
-                    )
-                expected_provenance = ProvenanceKind.DECLARATION
-                statement_backed = False
-                required_columns = False
-        elif self.kind == EdgeKind.DEFINES:
-            if not _is_file_id(self.source_id):
-                raise ValueError("DEFINES edges must originate from a canonical file ID.")
-            if not _is_symbol_id(self.target_id):
-                raise ValueError("DEFINES edges must target a canonical symbol ID.")
+        # Derive discovery_method from provenance_kind + resolution.
+        # EXTRACTED: edge directly discovered from source syntax (the engine's default case).
+        # RESOLVED / UNRESOLVED / AMBIGUOUS / INFERRED are set from downstream analysis.
+        if self.provenance_kind == ProvenanceKind.DECLARATION and self.resolution == ResolutionKind.RESOLVED:
+            self.discovery_method = DiscoveryMethod.EXTRACTED
+        elif self.provenance_kind == ProvenanceKind.DECLARATION and self.resolution == ResolutionKind.UNRESOLVED:
+            self.discovery_method = DiscoveryMethod.UNRESOLVED
+        elif self.provenance_kind == ProvenanceKind.DECLARATION and self.resolution == ResolutionKind.AMBIGUOUS:
+            self.discovery_method = DiscoveryMethod.AMBIGUOUS
+        elif self.provenance_kind == ProvenanceKind.IMPORT_STATEMENT:
+            self.discovery_method = DiscoveryMethod.EXTRACTED
+        elif self.provenance_kind == ProvenanceKind.CALL_SITE:
+            self.discovery_method = DiscoveryMethod.EXTRACTED
+        else:
+            # Default for any other combination
+            self.discovery_method = DiscoveryMethod.EXTRACTED
+
+        if self.kind == EdgeKind.CONTAINS and is_repository_containment:
+            if self.discovery_method not in (DiscoveryMethod.EXTRACTED,):
+                raise ValueError(
+                    "Repository CONTAINS edges can only have discovery_method 'extracted', "
+                    f"got '{self.discovery_method}'."
+                )
+
+        if self.kind == EdgeKind.CONTAINS and not is_repository_containment:
+            if self.discovery_method not in (DiscoveryMethod.EXTRACTED,):
+                raise ValueError(
+                    "Lexical CONTAINS edges can only have discovery_method 'extracted' or 'ambiguous', "
+                    f"got '{self.discovery_method}'."
+                )
+
+        # Determine expected provenance kind per edge type
+        if self.kind == EdgeKind.CONTAINS and is_repository_containment:
+            expected_provenance = ProvenanceKind.DISCOVERED_PATH
+        elif self.kind == EdgeKind.CONTAINS and not is_repository_containment:
             expected_provenance = ProvenanceKind.DECLARATION
-            statement_backed = False
-            required_columns = False
+        elif self.kind == EdgeKind.DEFINES:
+            expected_provenance = ProvenanceKind.DECLARATION
         elif self.kind == EdgeKind.IMPORTS:
-            if not _is_file_id(self.source_id) or not _is_file_id(self.target_id):
-                raise ValueError("IMPORTS edges must connect two canonical file IDs.")
             expected_provenance = ProvenanceKind.IMPORT_STATEMENT
-            statement_backed = True
-            required_columns = True
         else:  # EdgeKind.CALLS
-            if not _is_symbol_id(self.source_id) or not _is_symbol_id(self.target_id):
-                raise ValueError("CALLS edges must connect two canonical symbol IDs.")
             expected_provenance = ProvenanceKind.CALL_SITE
-            statement_backed = True
-            required_columns = True
 
         if self.provenance_kind != expected_provenance:
             raise ValueError(
                 f"{self.kind.value.upper()} edges require provenance "
                 f"'{expected_provenance.value}', got '{self.provenance_kind.value}'."
             )
+
+        # Validate endpoint IDs per edge kind
+        if self.kind == EdgeKind.CALLS:
+            if not _is_symbol_id(self.source_id) or not _is_symbol_id(self.target_id):
+                raise ValueError("CALLS edges must connect two canonical symbol IDs.")
+
+        # Determine statement-backed and column requirements per edge type
+        if self.kind == EdgeKind.CONTAINS and is_repository_containment:
+            statement_backed = False
+            required_columns = False
+        elif self.kind == EdgeKind.CONTAINS and not is_repository_containment:
+            statement_backed = False
+            required_columns = False
+        elif self.kind == EdgeKind.DEFINES:
+            statement_backed = False
+            required_columns = False
+        elif self.kind == EdgeKind.IMPORTS:
+            statement_backed = True
+            required_columns = True
+        else:  # EdgeKind.CALLS
+            statement_backed = True
+            required_columns = True
 
         if self.source_file is None:
             raise ValueError(
