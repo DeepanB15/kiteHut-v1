@@ -24,7 +24,11 @@ Checks (fixed order, pure functions of the input graph):
 7. ``validate_provenance_consistency``— edge provenance kind, ``source_file``
                                         existence and ``source_hash`` agreement.
 8. ``detect_contradictions``          — self-referencing edges and containment
-                                        cycles.
+                                        cycles.  A ``CALLS`` edge from a symbol
+                                        to itself is accepted only when it is a
+                                        genuine recursive call site inside that
+                                        symbol's own declaration span; every
+                                        structural self-edge stays an error.
 
 Diagnotics are ordered by ``(relative_path, line, code, message, severity)``
 so identical graph input always yields byte-identical output.  ``validate_graph``
@@ -44,6 +48,7 @@ from app.code_graph.models import (
     GraphEdge,
     GraphValidationResult,
     ProvenanceKind,
+    ResolutionKind,
     SymbolNode,
     compute_file_id,
     compute_symbol_id,
@@ -758,12 +763,65 @@ def validate_provenance_consistency(
 # ---------------------------------------------------------------------------
 
 
+def _is_recursive_call_edge(edge: GraphEdge, symbols: dict) -> bool:
+    """
+    Return ``True`` only for a genuine recursive ``CALLS`` edge.
+
+    A self-referencing edge is legitimate exactly when the relationship
+    resolver found a real call expression inside the declaring symbol: the
+    edge must be a resolved ``CALLS`` edge with call-site provenance, and its
+    source span must fall inside the target symbol's declaration span in the
+    same file.  Anything less is treated as a structural contradiction.
+    """
+    if edge.kind != EdgeKind.CALLS:
+        return False
+    if edge.provenance_kind != ProvenanceKind.CALL_SITE:
+        return False
+    if edge.resolution != ResolutionKind.RESOLVED:
+        return False
+    if edge.source_id != edge.target_id:
+        return False
+    if edge.source_file is None:
+        return False
+
+    symbol = symbols.get(edge.source_id)
+    if symbol is None or symbol.relative_path != edge.source_file:
+        return False
+
+    if edge.start_line is None or edge.end_line is None:
+        return False
+    if edge.start_line < symbol.start_line or edge.end_line > symbol.end_line:
+        return False
+
+    # Column containment is checked only on the boundary lines, and only when
+    # both spans actually carry columns (symbols may omit them).
+    if edge.start_line == symbol.start_line:
+        if (
+            symbol.start_column is not None
+            and edge.start_column is not None
+            and edge.start_column < symbol.start_column
+        ):
+            return False
+    if edge.end_line == symbol.end_line:
+        if (
+            symbol.end_column is not None
+            and edge.end_column is not None
+            and edge.end_column > symbol.end_column
+        ):
+            return False
+
+    return True
+
+
 def detect_contradictions(graph: CodeGraph) -> List[GraphDiagnostic]:
-    """Report self-referencing edges and duplicate structural facts."""
+    """Report invalid self-referencing edges and duplicate structural facts."""
     diagnostics: List[GraphDiagnostic] = []
+    symbols = _symbol_by_id(graph)
 
     for edge in graph.edges:
         if edge.source_id == edge.target_id:
+            if _is_recursive_call_edge(edge, symbols):
+                continue
             diagnostics.append(
                 _error(
                     "self_referencing_edge",

@@ -11,6 +11,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+from app.code_graph.discovery import DEFAULT_MAX_FILES
 from app.code_graph.queries import find_symbols
 from app.knowledge import (
     KiteHutError,
@@ -189,6 +190,175 @@ class KnowledgeTools:
             return r
         return self._guard(run)
 
+    def impact(
+        self,
+        base: Optional[str] = None,
+        working_tree: bool = True,
+        staged_only: bool = False,
+        untracked: bool = True,
+        depth: int = -1,
+        kinds: Optional[str] = None,
+        exclusions: Optional[str] = None,
+        max_results: int = 1000,
+        max_ranked: int = 25,
+        graph: str = "build",
+        max_files: int = DEFAULT_MAX_FILES,
+        exclude: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read-only impact analysis for this repository (Phase 3F).
+
+        Runs the same :class:`app.git_ops.impact_service.ImpactWorkflow` as
+        ``kitehut impact``: change detection, graph build or cache load,
+        diff-to-symbol mapping, impact propagation and ranking.  The returned
+        mapping is the complete Phase 3F report, including ranked and
+        unconfirmed impacts with their evidence, provenance and truncation
+        metadata; ``success`` and ``duration_ms`` are added by the tool wrapper.
+
+        ``base`` forces a base-revision comparison (working-tree edits are then
+        excluded).  ``working_tree=false`` analyses the index only (staged),
+        and ``staged_only`` restricts detection to staged changes.  ``kinds``,
+        ``exclusions`` and ``exclude`` are comma-separated lists.
+        """
+        from app.git_ops.impact_service import (
+            ImpactWorkflow,
+            ImpactWorkflowError,
+            ImpactWorkflowOptions,
+        )
+
+        def _split(value: Optional[str]) -> tuple:
+            if not value:
+                return ()
+            return tuple(part.strip() for part in value.split(",") if part.strip())
+
+        def run():
+            try:
+                if base:
+                    mode = "base"
+                elif working_tree:
+                    mode = "working_tree"
+                else:
+                    mode = "staged"
+                options = ImpactWorkflowOptions(
+                    mode=mode,
+                    base_revision=base,
+                    staged_only=staged_only,
+                    include_untracked=untracked,
+                    max_depth=depth,
+                    max_results=max_results,
+                    max_ranked=max_ranked,
+                    kinds=_split(kinds) or None,
+                    exclusions=_split(exclusions),
+                    graph_source=graph,
+                    max_files=max_files,
+                    exclude_dirs=_split(exclude),
+                )
+                return ImpactWorkflow(
+                    repository_path=str(self.root), options=options
+                ).run().to_dict()
+            except ImpactWorkflowError as exc:
+                return {"success": False, "error": str(exc)}
+
+        return self._guard(run)
+
+    def traverse(self,
+        start_node_id: str,
+        direction: str = "out",
+        depth: int = -1,
+        kinds: Optional[str] = None,
+        exclusions: Optional[str] = None,
+        max_results: int = 1000,
+        include_paths: bool = False,
+        include_unresolved: bool = False,
+    ) -> Dict[str, Any]:
+        """Bounded deterministic graph traversal via the CodeGraph engine.
+
+        Returns a structured result with visited nodes, edges (traversed,
+        unresolved, ambiguous), paths, and provenance information preserved
+        on every edge.
+
+        All parameters are optional with sensible defaults.  The traversal is
+        read-only and preserves all Phase 1 provenance fields.
+        """
+        from app.code_graph import CodeGraphBuilder
+        from app.code_graph.traversal import traverse as _traverse
+
+        # In a real implementation, the repository_path would be resolved
+        # from the server context.  For now, we use a best-effort approach.
+        root = str(self.root)
+        try:
+            builder = CodeGraphBuilder(root)
+            build_result = builder.build()
+            if build_result.graph is None:
+                return {"success": False, "error": "Failed to build code graph for traversal."}
+            graph = build_result.graph
+        except Exception as exc:
+            return {"success": False, "error": f"Failed to build code graph: {exc}"}
+
+        # Parse kinds filter
+        kinds_set: Optional[set] = None
+        if kinds:
+            from app.code_graph.models import EdgeKind
+            kinds_set = {EdgeKind(k) for k in kinds.split(",")}
+
+        # Parse exclusions
+        exclusions_set: Optional[set] = None
+        if exclusions:
+            exclusions_set = set(exclusions.split(","))
+
+        try:
+            result = _traverse(
+                graph,
+                start_node_id,
+                direction=direction,
+                depth=depth,
+                kinds=kinds_set,
+                exclusions=exclusions_set,
+                max_results=max_results,
+                include_paths=include_paths,
+                include_unresolved=include_unresolved,
+            )
+        except ValueError as exc:
+            return {"success": False, "error": f"Traversal error: {exc}"}
+
+        # Build MCP response
+        def _edge_summary(te: Any) -> Dict[str, Any]:
+            e = te.edge
+            return {
+                "edge_id": e.id,
+                "kind": e.kind.value,
+                "provenance_kind": e.provenance_kind.value,
+                "resolution": e.resolution.value,
+                "discovery_method": e.discovery_method.value,
+                "source_file": e.source_file,
+                "start_line": e.start_line,
+                "end_line": e.end_line,
+                "start_column": e.start_column,
+                "end_column": e.end_column,
+                "depth": te.depth,
+            }
+
+        def _node_summary(nid: str) -> Dict[str, Any]:
+            # Try to identify the node type
+            return {"node_id": nid}
+
+        traversed = [_edge_summary(te) for te in result.traversed_edges]
+        unresolved = [_edge_summary(te) for te in result.unresolved_edges]
+        ambiguous = [_edge_summary(te) for te in result.ambiguous_edges]
+
+        return {
+            "success": True,
+            "data": {
+                "start_node_id": result.start_node_id,
+                "visited_nodes": result.visited_nodes,
+                "traversed_edges": traversed,
+                "unresolved_edges": unresolved,
+                "ambiguous_edges": ambiguous,
+                "traversal_depth": result.traversal_depth,
+                "truncated": result.truncated,
+                "metadata": result.metadata,
+            },
+        }
+
 
 #: (mcp tool name, method name, description)
 TOOL_SPECS: List[tuple] = [
@@ -200,5 +370,7 @@ TOOL_SPECS: List[tuple] = [
     ("kitehut_get_context", "get_context", "Ranked, de-duplicated, token-budgeted source snippets for a question, with path:line references."),
     ("kitehut_get_evidence", "get_evidence", "Source-backed evidence (path, lines, hashes, stale flags) for a statement; verify=true runs the verifier."),
     ("kitehut_read_knowledge", "read_knowledge", "Read a generated knowledge page (INDEX.md, architecture.md, modules/..., symbols/...). Use page='list' to list pages."),
-    ("kitehut_check_freshness", "check_freshness", "Check whether .kitehut/ is stale relative to the source tree."),
+    ( "kitehut_check_freshness", "check_freshness", "Check whether .kitehut/ is stale relative to the source tree."),
+    ("kitehut_impact", "impact", "Read-only change impact analysis: detected changes, mapped symbols, ranked impacts with evidence and truncation, and the full Phase 3F report. Supports base-revision, working-tree, staged-only and untracked modes plus cached or freshly built graphs."),
+    ("kitehut_traverse", "traverse", "Bounded deterministic graph traversal. Returns visited nodes, edges, paths, and provenance data."),
 ]

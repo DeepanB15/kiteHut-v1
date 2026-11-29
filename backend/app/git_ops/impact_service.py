@@ -64,6 +64,8 @@ from app.code_graph.discovery import DEFAULT_MAX_FILES, RepositoryScanner
 from app.code_graph.models import (
     CodeGraph,
     EdgeKind,
+    GraphBuildStatus,
+    GraphDiagnostic,
     SymbolNode,
     normalize_repository_path,
 )
@@ -411,6 +413,45 @@ def _unit_record(unit: ChangeUnit) -> Dict[str, Any]:
     }
 
 
+def _relationship_diagnostic_records(
+    diagnostics: Sequence[GraphDiagnostic], *, kind: str
+) -> List[Dict[str, Any]]:
+    """JSON records for unresolved imports/calls, in the builder's sort order.
+
+    ``GraphDiagnostic`` carries only code/message/severity/location, so the
+    record exposes exactly that.  Target information is never extracted from
+    the message text (that would invent structure); the verbatim message keeps
+    the import name or callee as the builder reported it.
+    """
+    records = [
+        {
+            "code": diagnostic.code,
+            "kind": kind,
+            "severity": _enum_value(diagnostic.severity),
+            "path": (
+                _norm(diagnostic.relative_path)
+                if diagnostic.relative_path
+                else None
+            ),
+            "line": diagnostic.line,
+            "entity_id": diagnostic.entity_id,
+            "message": diagnostic.message,
+            "resolution": "unresolved",
+        }
+        for diagnostic in diagnostics
+    ]
+    records.sort(
+        key=lambda record: (
+            record["path"] or "",
+            record["line"] or 0,
+            record["code"],
+            record["message"],
+            record["severity"] or "",
+        )
+    )
+    return records
+
+
 def _changeset_summary(units: Sequence[ChangeUnit]) -> Dict[str, Any]:
     """Changeset statistics without ``Changeset.to_dict()``'s timestamp."""
     by_status = {status.value: 0 for status in ChangeStatus}
@@ -656,16 +697,31 @@ class ImpactWorkflow:
                 f"Graph build reported {len(diagnostics)} diagnostics; only the "
                 f"first {_MAX_INLINE_DIAGNOSTICS} are listed."
             )
+        unresolved_imports = _relationship_diagnostic_records(
+            result.unresolved_imports, kind="import"
+        )
+        unresolved_calls = _relationship_diagnostic_records(
+            result.unresolved_calls, kind="call"
+        )
+        build_status = _enum_value(result.status)
         info = {
             "source": _GRAPH_BUILD,
             "fresh": True,
             "cache_path": None,
-            "build_status": _enum_value(result.status),
+            "build_status": build_status,
+            # A partial build still yields a usable graph, but analysis is
+            # incomplete; the report must say so (and the CLI exits 3).
+            "degraded": result.status != GraphBuildStatus.COMPLETE,
             "truncated": result.truncated,
             "file_count": len(result.graph.files),
             "symbol_count": len(result.graph.symbols),
             "edge_count": len(result.graph.edges),
             "diagnostic_count": len(diagnostics),
+            "relationship_diagnostics_available": True,
+            "unresolved_import_count": len(unresolved_imports),
+            "unresolved_call_count": len(unresolved_calls),
+            "unresolved_imports": unresolved_imports,
+            "unresolved_calls": unresolved_calls,
         }
         return result.graph, info, warnings
 
@@ -686,11 +742,19 @@ class ImpactWorkflow:
             "fresh": None,
             "cache_path": cache_path,
             "build_status": None,
+            "degraded": False,
             "truncated": False,
             "file_count": len(graph.files),
             "symbol_count": len(graph.symbols),
             "edge_count": len(graph.edges),
             "diagnostic_count": 0,
+            # The serialized graph does not carry relationship diagnostics, so
+            # zero counts here mean "not available", never "none found".
+            "relationship_diagnostics_available": False,
+            "unresolved_import_count": 0,
+            "unresolved_call_count": 0,
+            "unresolved_imports": [],
+            "unresolved_calls": [],
         }
         warnings = [
             "The code graph was loaded from "

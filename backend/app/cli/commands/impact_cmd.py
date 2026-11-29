@@ -2,7 +2,8 @@
 
 Runs the Phase 3F impact-analysis workflow and displays results.
 
-Exit codes: 0 success · 1 analysis with warnings/degraded detection · 2 usage error · 3 workflow/error
+Exit codes: 0 success · 1 workflow error · 2 usage error · 3 analysis completed with
+warnings, degraded detection or truncation
 """
 
 from __future__ import annotations
@@ -31,7 +32,14 @@ from app.git_ops.impact_service import (
 )
 
 
-@click.command(name="impact", help="Run impact analysis on the repository.")
+@click.command(
+    name="impact",
+    help="Run impact analysis on the repository.",
+    epilog=(
+        "Exit codes: 0 success; 1 workflow error; 2 usage error; "
+        "3 completed with warnings, degraded detection or truncation."
+    ),
+)
 @click.argument("path", default=".", type=click.Path(exists=True, file_okay=False, dir_okay=True))
 @click.option(
     "--base",
@@ -98,7 +106,10 @@ from app.git_ops.impact_service import (
     default=25,
     show_default=True,
     type=click.IntRange(min=1),
-    help="Maximum number of ranked impacts to display.",
+    help=(
+        "Maximum number of ranked components retained in the report "
+        "(human-readable and JSON output)."
+    ),
 )
 @click.option(
     "--graph",
@@ -204,7 +215,12 @@ def impact_command(
             # stdout must contain valid JSON only; diagnostics go to stderr.
             click.echo(report.to_json())
         else:
-            _display_impact_human(report, path=path, max_ranked=max_ranked)
+            _display_impact_human(
+                report,
+                path=path,
+                max_ranked=max_ranked,
+                show_ranked=show_ranked,
+            )
 
         # 0 = clean analysis, 3 = completed with warnings / degraded / truncated.
         sys.exit(EXIT_WITH_WARNINGS if _has_caveats(report) else EXIT_OK)
@@ -235,16 +251,47 @@ def _is_truncated(report) -> bool:
 
 
 def _has_caveats(report) -> bool:
-    """True when analysis completed with warnings, degraded detection or truncation."""
+    """True when analysis completed with warnings, degradation or truncation.
+
+    A partial code-graph build still yields a usable graph, but the analysis is
+    built from an incomplete view of the repository, so it is reported as a
+    caveat (exit 3) rather than success.
+    """
     change_detection = getattr(report, "change_detection", {}) or {}
     if change_detection.get("degraded", False) or change_detection.get("errors"):
+        return True
+    graph = getattr(report, "graph", {}) or {}
+    if (
+        graph.get("degraded", False)
+        or graph.get("truncated", False)
+        or graph.get("build_status") not in (None, "complete")
+    ):
         return True
     if _is_truncated(report):
         return True
     return False
 
 
-def _display_impact_human(report, *, path: str, max_ranked: int) -> None:
+def _impact_label(record) -> str:
+    """Display name of a ranked impact's component.
+
+    Ranked records nest the original Phase 3D record under ``original_impact``;
+    the component's name lives there as ``node_name``.  ``node_id`` is the only
+    fallback, so a row never claims a name it does not have.
+    """
+    impact = record.get("original_impact") or {}
+    return impact.get("node_name") or record.get("node_id") or "N/A"
+
+
+def _impact_location(record) -> str:
+    """Repository-relative path of a ranked impact's component."""
+    impact = record.get("original_impact") or {}
+    return impact.get("node_relative_path") or "N/A"
+
+
+def _display_impact_human(
+    report, *, path: str, max_ranked: int, show_ranked: bool = True
+) -> None:
     """Display the impact report in human-readable format."""
     repo = getattr(report, "repository", {}) or {}
     print_header(f"Impact Analysis: {repo.get('name') or path}")
@@ -254,6 +301,19 @@ def _display_impact_human(report, *, path: str, max_ranked: int) -> None:
     print_bullet(f"Files: {repo.get('file_count', 0)}")
     print_bullet(f"Symbols: {repo.get('symbol_count', 0)}")
     print_bullet(f"Relationships (edges): {repo.get('relationship_count', 0)}")
+
+    graph = getattr(report, "graph", {}) or {}
+    if graph.get("build_status") not in (None, "complete"):
+        print_warning(
+            "Code graph build status: "
+            f"{graph.get('build_status')} - analysis may be incomplete."
+        )
+    if graph.get("relationship_diagnostics_available"):
+        unresolved_imports = graph.get("unresolved_import_count", 0)
+        unresolved_calls = graph.get("unresolved_call_count", 0)
+        if unresolved_imports or unresolved_calls:
+            print_bullet(f"Unresolved imports: {unresolved_imports}")
+            print_bullet(f"Unresolved calls: {unresolved_calls}")
 
     modes = getattr(report, "mode", {}) or {}
     print_header("Detection")
@@ -301,36 +361,61 @@ def _display_impact_human(report, *, path: str, max_ranked: int) -> None:
     print_bullet(f"Unresolved impacts: {summary.get('unresolved_impact_count', 0)}")
     print_bullet(f"Ambiguous impacts: {summary.get('ambiguous_impact_count', 0)}")
 
+    truncation = getattr(report, "truncation", {}) or {}
+
     ranked_impacts = getattr(report, "ranked_impacts", []) or []
-    if ranked_impacts:
+    if show_ranked and ranked_impacts:
         shown = min(len(ranked_impacts), max_ranked)
-        print_header(f"Ranked Impacts (top {shown} of {len(ranked_impacts)})")
+        total = truncation.get("components_found") or len(ranked_impacts)
+        print_header(f"Ranked Impacts (top {shown} of {total})")
         for index, record in enumerate(ranked_impacts[:shown], start=1):
             tier = record.get("priority_tier", "N/A")
             score = record.get("priority_score")
-            label = record.get("qualified_name") or record.get("name") or "N/A"
-            location = record.get("path", "N/A")
+            label = _impact_label(record)
+            location = _impact_location(record)
             suffix = f" score={score}" if score is not None else ""
             print_bullet(f"{index}. [{tier}] {label} ({location}){suffix}")
 
     unconfirmed = getattr(report, "unconfirmed_impacts", []) or []
-    if unconfirmed:
+    if show_ranked and unconfirmed:
         print_header(f"Unconfirmed Impacts ({len(unconfirmed)})")
         for record in unconfirmed[:max_ranked]:
-            label = record.get("qualified_name") or record.get("name") or "N/A"
-            location = record.get("path", "N/A")
+            label = _impact_label(record)
+            location = _impact_location(record)
             print_bullet(f"{label} ({location})")
 
     if _is_truncated(report):
-        truncation = getattr(report, "truncation", {}) or {}
         print_header("Truncation")
-        print_warning(
-            "Results were truncated: impacts discovered "
-            f"{truncation.get('impacts_discovered', 0)}, returned "
-            f"{truncation.get('impacts_returned', 0)}; components found "
-            f"{truncation.get('components_found', 0)}, returned "
-            f"{truncation.get('components_returned', 0)}."
-        )
+        if truncation.get("ranking_truncated"):
+            if truncation.get("components_returned", 0) < truncation.get(
+                "components_found", 0
+            ):
+                print_warning(
+                    "Confirmed ranked impacts were truncated: "
+                    f"{truncation.get('components_found', 0)} component(s) "
+                    f"found, {truncation.get('components_returned', 0)} "
+                    "retained "
+                    f"(limit max_ranked={truncation.get('max_ranked')})."
+                )
+            if truncation.get("unconfirmed_components_returned", 0) < truncation.get(
+                "unconfirmed_components_found", 0
+            ):
+                print_warning(
+                    "Unconfirmed ranked impacts were truncated: "
+                    f"{truncation.get('unconfirmed_components_found', 0)} "
+                    "component(s) found, "
+                    f"{truncation.get('unconfirmed_components_returned', 0)} "
+                    "retained "
+                    f"(limit max_unconfirmed={truncation.get('max_unconfirmed')})."
+                )
+        discovered = truncation.get("impacts_discovered", 0)
+        returned = truncation.get("impacts_returned", 0)
+        if truncation.get("analysis_truncated") or discovered != returned:
+            print_warning(
+                "Impact records were truncated: "
+                f"{discovered} discovered, {returned} returned "
+                f"(limit max_results={truncation.get('max_results')})."
+            )
 
     analysis_warnings = getattr(report, "analysis_warnings", []) or []
     if analysis_warnings:

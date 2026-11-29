@@ -20,6 +20,8 @@ import pytest
 from click.testing import CliRunner
 
 from app.cli.main import cli
+from app.git_ops import impact_service as impact_service_module
+from app.git_ops.ranking import PriorityTier, RankedImpact
 
 pytestmark = pytest.mark.usefixtures("repo_factory")
 
@@ -45,6 +47,59 @@ def invoke_json(runner: CliRunner, *args: str):
     assert result.stdout, f"no stdout; exit={result.exit_code} stderr={result.stderr!r}"
     payload = json.loads(result.stdout)  # must be valid JSON, stdout only
     return result, payload
+
+
+def section(output: str, heading: str) -> str:
+    """Return the block of human output under ``heading``."""
+    lines = output.splitlines()
+    start = next(
+        index for index, line in enumerate(lines) if heading in line
+    )
+    collected = [lines[start]]
+    for line in lines[start + 1 :]:
+        if line.startswith("=== "):
+            break
+        collected.append(line)
+    return "\n".join(collected)
+
+
+def synthetic_ranked_impact(
+    node_id: str,
+    *,
+    name: str,
+    relative_path: str,
+    confirmed: bool,
+) -> RankedImpact:
+    """Minimal rank record that mirrors the real ``RankedImpact`` shape."""
+    record = {
+        "node_id": node_id,
+        "classification": "direct" if confirmed else "unresolved",
+        "depth": 1,
+        "edge_id": f"edge:v1:{'d' * 64}",
+        "edge_kind": "imports",
+        "resolution": "resolved" if confirmed else "unresolved",
+        "evidence_confidence": "high" if confirmed else "low",
+        "mapping_confidence": "exact",
+        "path": [node_id],
+        "node_name": name,
+        "node_kind": "symbol",
+        "node_relative_path": relative_path,
+    }
+    return RankedImpact(
+        record=record,
+        node_id=node_id,
+        priority_score=60.0 if confirmed else 12.5,
+        priority_tier=PriorityTier.P2 if confirmed else PriorityTier.P5,
+        confirmed=confirmed,
+        classification=record["classification"],
+        depth=1,
+        factor_values={},
+        factor_contributions={},
+        evidence_paths=[[node_id]],
+        independent_path_count=1,
+        explanation="synthetic",
+        confidence_limitations=[],
+    )
 
 
 class TestImpactCommandBasics:
@@ -209,7 +264,9 @@ class TestImpactJsonOutput:
 class TestImpactModes:
     def test_base_revision_mode(self, runner, repo_factory):
         repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
-        first = repo.commit("second")
+        # A committed change that establishes the base revision.
+        repo.write("pkg/main.py", SIMPLE_MODULE + "\n\ndef first_change():\n    return 0\n")
+        repo.commit("second")
         # A committed change after the base.
         repo.write("pkg/main.py", SIMPLE_MODULE + "\n\ndef later():\n    return 1\n")
         repo.commit("third")
@@ -222,6 +279,7 @@ class TestImpactModes:
 
     def test_base_revision_excludes_working_tree_edits(self, runner, repo_factory):
         repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
+        repo.write("pkg/main.py", SIMPLE_MODULE + "\n\ndef committed():\n    return 1\n")
         repo.commit("second")
         # Dirty working tree only: must not appear in a base comparison.
         repo.write("pkg/main.py", SIMPLE_MODULE + "\n\ndef dirty():\n    return 2\n")
@@ -281,12 +339,15 @@ class TestImpactGraphModes:
     def test_cached_graph_mode_reports_source(self, runner, repo_factory):
         """When a graph is cached, ``--graph cached`` loads it and says so."""
         from app.code_graph import CodeGraphBuilder
-        from app.knowledge.store import save_graph
+        from app.code_graph.serialization import write_graph_file
 
         repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
         graph = CodeGraphBuilder(repo.root).build().graph
         assert graph is not None
-        save_graph(repo.root, graph)
+        destination = repo.root / ".kitehut" / "graph" / "repository.json"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        written, diagnostics = write_graph_file(graph, destination, validate=True)
+        assert written, [diagnostic.message for diagnostic in diagnostics]
 
         repo.write("pkg/main.py", SIMPLE_MODULE.replace("42", "71"))
 
@@ -448,3 +509,164 @@ class TestImpactScopeAndRankingPresentation:
         if payload["ranked_impacts"]:
             result = runner.invoke(cli, ["impact", str(repo.root)])
             assert "=== Ranked Impacts" in result.output
+
+
+class TestRankedImpactLabels:
+    """Ranked rows must name the component and its file, not print N/A."""
+
+    def test_ranked_rows_show_node_name_and_relative_path(self, runner, repo_factory):
+        repo = repo_factory(
+            {
+                "pkg/a.py": "def a():\n    return 1\n",
+                "pkg/b.py": "from pkg.a import a\n\ndef b():\n    return a()\n",
+            }
+        )
+        repo.write("pkg/a.py", "def a():\n    return 5\n")
+
+        result = runner.invoke(cli, ["impact", str(repo.root)])
+        assert result.exit_code == 0, result.output
+        block = section(result.output, "=== Ranked Impacts")
+        assert "pkg/b.py" in block, block
+        assert "N/A" not in block, block
+        assert any(
+            line.split("] ", 1)[-1].startswith("b (pkg/b.py")
+            for line in block.splitlines()
+            if "] " in line
+        ), block
+
+    def test_unconfirmed_rows_show_node_name_and_relative_path(
+        self, runner, repo_factory, monkeypatch
+    ):
+        repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
+        repo.write("pkg/main.py", SIMPLE_MODULE.replace("42", "43"))
+        real_rank_impacts = impact_service_module.rank_impacts
+
+        def fake_rank_impacts(*args, **kwargs):
+            ranking = real_rank_impacts(*args, **kwargs)
+            ranking.unconfirmed_impacts = [
+                synthetic_ranked_impact(
+                    "symbol:v1:" + "c" * 64,
+                    name="orphan_symbol",
+                    relative_path="pkg/orphan.py",
+                    confirmed=False,
+                )
+            ]
+            return ranking
+
+        monkeypatch.setattr(impact_service_module, "rank_impacts", fake_rank_impacts)
+
+        result = runner.invoke(cli, ["impact", str(repo.root)])
+        assert result.exit_code == 0, result.output
+        block = section(result.output, "=== Unconfirmed Impacts")
+        assert "orphan_symbol (pkg/orphan.py)" in block, block
+        assert "N/A" not in block, block
+
+    def test_json_record_schema_is_unchanged(self, runner, repo_factory):
+        repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
+        repo.write("pkg/main.py", SIMPLE_MODULE.replace("42", "43"))
+
+        _, payload = invoke_json(runner, str(repo.root))
+        assert payload["ranked_impacts"], "fixture should rank at least one record"
+        record = payload["ranked_impacts"][0]
+        assert set(record) == {
+            "classification",
+            "confidence_limitations",
+            "confirmed",
+            "depth",
+            "evidence_paths",
+            "explanation",
+            "factor_contributions",
+            "factor_values",
+            "independent_path_count",
+            "node_id",
+            "original_impact",
+            "priority_score",
+            "priority_tier",
+        }
+        # Display data is derived from the nested record, never injected into it.
+        assert record["original_impact"]["node_name"]
+        assert record["original_impact"]["node_relative_path"] == "pkg/main.py"
+        assert "label" not in record and "location" not in record
+
+
+class TestTruncationReporting:
+    CODE = {
+        "pkg/a.py": "def a():\n    return 1\n",
+        "pkg/b.py": "from pkg.a import a\n\ndef b():\n    return a()\n",
+        "pkg/c.py": "from pkg.b import b\n\ndef c():\n    return b()\n",
+    }
+
+    def test_ranked_header_shows_untruncated_total(self, runner, repo_factory):
+        repo = repo_factory(self.CODE)
+        repo.write("pkg/a.py", "def a():\n    return 5\n")
+
+        _, payload = invoke_json(runner, str(repo.root), "--max-ranked", "1")
+        found = payload["truncation"]["components_found"]
+        assert found > 1, payload["truncation"]
+
+        result = runner.invoke(cli, ["impact", str(repo.root), "--max-ranked", "1"])
+        assert result.exit_code == 3, result.output
+        header = section(result.output, "=== Ranked Impacts")
+        assert f"(top 1 of {found})" in header, header
+        assert "top 1 of 1" not in header, header
+
+    def test_truncation_notice_names_limit_and_true_counts(self, runner, repo_factory):
+        repo = repo_factory(self.CODE)
+        repo.write("pkg/a.py", "def a():\n    return 5\n")
+
+        _, payload = invoke_json(runner, str(repo.root), "--max-ranked", "1")
+        truncation = payload["truncation"]
+        found = truncation["components_found"]
+        returned = truncation["components_returned"]
+        assert found > returned == 1, truncation
+
+        result = runner.invoke(cli, ["impact", str(repo.root), "--max-ranked", "1"])
+        assert result.exit_code == 3, result.output
+        block = section(result.output, "=== Truncation")
+        assert "max_ranked=1" in block, block
+        assert f"{found} component(s) found, {returned} retained" in block, block
+        # Records were not truncated, so the notice must not claim they were.
+        assert "Impact records were truncated" not in block, block
+
+    def test_unconfirmed_only_truncation_is_reported(
+        self, runner, repo_factory, monkeypatch
+    ):
+        repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
+        repo.write("pkg/main.py", SIMPLE_MODULE.replace("42", "43"))
+        real_rank_impacts = impact_service_module.rank_impacts
+
+        def fake_rank_impacts(*args, **kwargs):
+            ranking = real_rank_impacts(*args, **kwargs)
+            ranking.unconfirmed_impacts = [
+                synthetic_ranked_impact(
+                    "symbol:v1:" + "e" * 64,
+                    name="ambiguous_target",
+                    relative_path="pkg/ambiguous.py",
+                    confirmed=False,
+                )
+            ]
+            ranking.ranking_metadata.update(
+                {
+                    "unconfirmed_truncated": True,
+                    "unconfirmed_components_found": 3,
+                    "unconfirmed_components_returned": 1,
+                    "max_unconfirmed": 1,
+                }
+            )
+            return ranking
+
+        monkeypatch.setattr(impact_service_module, "rank_impacts", fake_rank_impacts)
+
+        _, payload = invoke_json(runner, str(repo.root))
+        assert payload["truncation"]["unconfirmed_components_found"] == 3
+        assert payload["truncation"]["unconfirmed_components_returned"] == 1
+        assert payload["ranking"]["metadata"]["confirmed_truncated"] is False
+
+        result = runner.invoke(cli, ["impact", str(repo.root)])
+        assert result.exit_code == 3, result.output
+        block = section(result.output, "=== Truncation")
+        assert "Unconfirmed ranked impacts were truncated" in block, block
+        assert "3 component(s) found, 1 retained" in block, block
+        assert "max_unconfirmed=1" in block, block
+        assert "Confirmed ranked impacts were truncated" not in block, block
+        assert "Impact records were truncated" not in block, block
