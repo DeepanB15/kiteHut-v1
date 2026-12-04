@@ -289,6 +289,110 @@ def _impact_location(record) -> str:
     return impact.get("node_relative_path") or "N/A"
 
 
+#: Detail rows a human-readable section prints before summarizing the rest.
+_DETAIL_LIMIT = 20
+
+
+def _print_capped(rows, *, limit: int = _DETAIL_LIMIT) -> None:
+    """Print deterministic detail rows, stating how many were withheld."""
+    for row in rows[:limit]:
+        print_bullet(row)
+    remaining = len(rows) - limit
+    if remaining > 0:
+        print_bullet(dim(f"... {remaining} more not shown (limit {limit})."))
+
+
+def _change_flags(record) -> str:
+    """Staging/status flags for a changed-file record."""
+    flags = [
+        name
+        for key, name in (
+            ("is_staged", "staged"),
+            ("is_unstaged", "unstaged"),
+            ("is_untracked", "untracked"),
+            ("is_deleted", "deleted"),
+            ("is_renamed", "renamed"),
+        )
+        if record.get(key)
+    ]
+    return f" [{', '.join(flags)}]" if flags else ""
+
+
+def _print_changed_files(records) -> None:
+    if not records:
+        return
+    _print_capped(
+        [
+            f"{record.get('path', 'N/A')} [{record.get('status', 'unknown')}]"
+            + _change_flags(record)
+            + (
+                f" (from {record['previous_path']})"
+                if record.get("previous_path")
+                else ""
+            )
+            for record in records
+        ]
+    )
+
+
+def _print_changed_symbols(records) -> None:
+    if not records:
+        return
+    _print_capped(
+        [
+            f"{record.get('name') or record.get('qualified_name') or record.get('node_id')}"
+            f" ({record.get('path', 'N/A')}:{record.get('start_line')}"
+            f"-{record.get('end_line')}) via {record.get('resolution', 'unknown')}"
+            for record in records
+        ]
+    )
+
+
+def _print_mapped_changes(records) -> None:
+    if not records:
+        return
+    _print_capped(
+        [
+            f"{record.get('path', 'N/A')} -> {record.get('symbol_count', 0)} "
+            f"symbol(s) [{record.get('mapping_confidence', 'unknown')}]"
+            for record in records
+        ]
+    )
+
+
+def _print_unmapped_changes(records) -> None:
+    if not records:
+        return
+    _print_capped(
+        [
+            f"{record.get('path', 'N/A')} [{record.get('status', 'unknown')}]: "
+            f"{record.get('reason', 'unmapped')}"
+            for record in records
+        ]
+    )
+
+
+def _impact_row(record) -> str:
+    """One direct/transitive impact with the evidence that produced it."""
+    name = record.get("node_name") or record.get("node_id") or "N/A"
+    location = record.get("node_relative_path") or "unknown"
+    details = [f"depth={record.get('depth', 0)}"]
+    if record.get("edge_kind"):
+        details.append(f"edge={record['edge_kind']}")
+    if record.get("evidence_confidence"):
+        details.append(f"confidence={record['evidence_confidence']}")
+    if record.get("mapping_confidence"):
+        details.append(f"mapping={record['mapping_confidence']}")
+    return f"{name} ({location}) " + ", ".join(details)
+
+
+def _print_impact_bucket(label: str, records) -> None:
+    if not records:
+        return
+    print_bullet(bold(f"{label} ({len(records)}):"))
+    _print_capped([_impact_row(record) for record in records])
+
+
 def _display_impact_human(
     report, *, path: str, max_ranked: int, show_ranked: bool = True
 ) -> None:
@@ -346,6 +450,8 @@ def _display_impact_human(
     print_bullet(f"Changed files: {summary.get('changed_file_count', 0)}")
     print_bullet(f"Changed symbols: {summary.get('changed_symbol_count', 0)}")
     print_bullet(f"Deleted changes: {summary.get('deleted_change_count', 0)}")
+    _print_changed_files(getattr(report, "changed_files", []) or [])
+    _print_changed_symbols(getattr(report, "changed_symbols", []) or [])
 
     print_header("Mapping")
     symbol_mapping = getattr(report, "symbol_mapping", {}) or {}
@@ -353,6 +459,8 @@ def _display_impact_human(
     print_bullet(f"Unmapped changes: {summary.get('unmapped_change_count', 0)}")
     print_bullet(f"Symbol-level files: {symbol_mapping.get('symbol_level_file_count', 0)}")
     print_bullet(f"File-level-only files: {symbol_mapping.get('file_level_only_file_count', 0)}")
+    _print_mapped_changes(getattr(report, "mapped_changes", []) or [])
+    _print_unmapped_changes(getattr(report, "unmapped_changes", []) or [])
 
     print_header("Impacts")
     print_bullet(f"Direct impacts: {summary.get('direct_impact_count', 0)}")
@@ -360,6 +468,8 @@ def _display_impact_human(
     print_bullet(f"Confirmed impacts: {summary.get('confirmed_impact_count', 0)}")
     print_bullet(f"Unresolved impacts: {summary.get('unresolved_impact_count', 0)}")
     print_bullet(f"Ambiguous impacts: {summary.get('ambiguous_impact_count', 0)}")
+    _print_impact_bucket("Direct", getattr(report, "direct_impacts", []) or [])
+    _print_impact_bucket("Transitive", getattr(report, "transitive_impacts", []) or [])
 
     truncation = getattr(report, "truncation", {}) or {}
 
@@ -374,7 +484,14 @@ def _display_impact_human(
             label = _impact_label(record)
             location = _impact_location(record)
             suffix = f" score={score}" if score is not None else ""
-            print_bullet(f"{index}. [{tier}] {label} ({location}){suffix}")
+            target = label if label == location else f"{label} ({location})"
+            print_bullet(f"{index}. [{tier}] {target}{suffix}")
+            # The report's explanation opens with the causal sentence; the full
+            # factor breakdown stays in the JSON evidence and is not repeated here.
+            explanation = str(record.get("explanation") or "")
+            if explanation:
+                why = explanation.split(". ", 1)[0].rstrip(".")
+                print_bullet(dim(f"why: {why}"), indent=2)
 
     unconfirmed = getattr(report, "unconfirmed_impacts", []) or []
     if show_ranked and unconfirmed:
@@ -382,7 +499,13 @@ def _display_impact_human(
         for record in unconfirmed[:max_ranked]:
             label = _impact_label(record)
             location = _impact_location(record)
-            print_bullet(f"{label} ({location})")
+            tier = record.get("priority_tier")
+            classification = record.get("classification")
+            suffix = f" [{tier}]" if tier else ""
+            if classification:
+                suffix += f" {classification}"
+            target = label if label == location else f"{label} ({location})"
+            print_bullet(f"{target}{suffix}")
 
     if _is_truncated(report):
         print_header("Truncation")

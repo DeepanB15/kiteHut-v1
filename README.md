@@ -180,7 +180,7 @@ codex  mcp add kitehut -- kitehut mcp /path/to/project     # OpenAI Codex
 The server is **read-only by default**: `kitehut_overview`, `kitehut_search_symbols`,
 `kitehut_find_callers`, `kitehut_find_callees`, `kitehut_find_dependencies`,
 `kitehut_get_context`, `kitehut_get_evidence`, `kitehut_read_knowledge`,
-`kitehut_check_freshness`, plus read-only repository tools. Tools that write files, run
+`kitehut_check_freshness`, `kitehut_impact`, plus read-only repository tools. Tools that write files, run
 commands or change git state exist only behind `--allow-agent-tools`.
 
 What was actually verified (and what was not) is spelled out in

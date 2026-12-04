@@ -371,6 +371,6 @@ TOOL_SPECS: List[tuple] = [
     ("kitehut_get_evidence", "get_evidence", "Source-backed evidence (path, lines, hashes, stale flags) for a statement; verify=true runs the verifier."),
     ("kitehut_read_knowledge", "read_knowledge", "Read a generated knowledge page (INDEX.md, architecture.md, modules/..., symbols/...). Use page='list' to list pages."),
     ( "kitehut_check_freshness", "check_freshness", "Check whether .kitehut/ is stale relative to the source tree."),
-    ("kitehut_impact", "impact", "Read-only change impact analysis: detected changes, mapped symbols, ranked impacts with evidence and truncation, and the full Phase 3F report. Supports base-revision, working-tree, staged-only and untracked modes plus cached or freshly built graphs."),
+    ("kitehut_impact", "impact", "Read-only change impact analysis: detected changes, mapped symbols, ranked impacts with evidence and truncation, and the full Phase 3F report. Supports base-revision, working-tree, staged-only and untracked modes plus cached or freshly built graphs. Static analysis only: a dependency path means a component could be affected, never that it fails at runtime."),
     ("kitehut_traverse", "traverse", "Bounded deterministic graph traversal. Returns visited nodes, edges, paths, and provenance data."),
 ]

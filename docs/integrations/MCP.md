@@ -19,6 +19,7 @@ kitehut mcp /path/to/project --allow-agent-tools   # opt in to tools that write/
 | `kitehut_get_evidence` | source-backed evidence + verdict |
 | `kitehut_read_knowledge` | read a generated Markdown page (path-confined to `.kitehut/knowledge`) |
 | `kitehut_check_freshness` | fresh / stale / missing, with changed files |
+| `kitehut_impact` | static change impact analysis: detected changes, mapped symbols, ranked impacts with evidence; accepts `base`, `working_tree`, `staged_only`, `untracked`, `depth`, `kinds`, `exclusions`, `max_results`, `max_ranked`, `graph`, `max_files`, `exclude` |
 
 Plus the legacy read-only repository tools. Mutating legacy tools are registered **only** with `--allow-agent-tools`.
 Tool results are bounded in size and snippets are passed through best-effort secret redaction.
