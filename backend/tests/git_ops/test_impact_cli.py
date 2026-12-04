@@ -169,6 +169,28 @@ class TestImpactCommandBasics:
         assert "static_impact_only: true" in output
         assert "runtime_failure_verified: false" in output
 
+    def test_human_readable_mode_lists_details_not_only_counts(
+        self, runner, repo_factory
+    ):
+        """Step 3 requires the changes, mapping and impacts themselves, not counts."""
+        repo = repo_factory(
+            {
+                "pkg/a.py": "def a():\n    return 1\n",
+                "pkg/b.py": "from pkg.a import a\n\ndef b():\n    return a()\n",
+            }
+        )
+        repo.write("pkg/a.py", "def a():\n    return 2\n")
+
+        result = runner.invoke(cli, ["impact", str(repo.root)])
+        assert result.exit_code == 0, result.output
+        output = result.output
+        assert "pkg/a.py [modified]" in output
+        assert "a (pkg/a.py:" in output
+        assert "pkg/a.py -> " in output
+        assert "Direct (" in output
+        assert "edge=" in output
+        assert "why:" in output
+
     def test_no_changes_reports_empty_changeset(self, runner, repo_factory):
         repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
         result, payload = invoke_json(runner, str(repo.root))

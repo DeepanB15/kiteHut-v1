@@ -204,6 +204,45 @@ class TestErrors:
         assert payload["error"].strip()
 
 
+class TestInputValidation:
+    @pytest.mark.parametrize(
+        "options, fragment",
+        [
+            ({"graph": "bogus"}, "graph_source"),
+            ({"kinds": "contains"}, "never propagates impact"),
+            ({"kinds": "not-a-kind"}, "unknown edge kind"),
+            ({"depth": -5}, "max_depth"),
+            ({"max_ranked": 0}, "max_ranked"),
+            ({"max_results": 0}, "max_results"),
+            ({"base": "HEAD", "staged_only": True}, "cannot be combined"),
+        ],
+    )
+    def test_invalid_options_are_rejected_cleanly(self, repo_factory, options, fragment):
+        repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
+        repo.write("pkg/main.py", SIMPLE_MODULE.replace("42", "55"))
+
+        payload = KnowledgeTools(str(repo.root)).impact(**options)
+        assert payload["success"] is False
+        assert fragment in payload["error"].lower()
+        assert "Traceback" not in payload["error"]
+
+    def test_rejected_options_do_not_run_the_workflow(self, repo_factory, monkeypatch):
+        from app.git_ops import impact_service
+
+        repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
+        calls = []
+
+        class _Forbidden:
+            def __init__(self, *args, **kwargs):
+                calls.append(args)
+                raise AssertionError("workflow must not run for invalid options")
+
+        monkeypatch.setattr(impact_service, "ImpactWorkflow", _Forbidden)
+        payload = KnowledgeTools(str(repo.root)).impact(graph="bogus")
+        assert payload["success"] is False
+        assert calls == []
+
+
 class TestModes:
     def test_base_revision_mode(self, repo_factory):
         repo = repo_factory({"pkg/main.py": SIMPLE_MODULE})
