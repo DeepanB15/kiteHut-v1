@@ -337,7 +337,11 @@ def _traverse_command(
     "include_unresolved",
     default=False,
     show_default=True,
-    help="Include unresolved/ambiguous edges in the result sets.",
+    help=(
+        "Accepted for compatibility; currently has no filtering effect. "
+        "Unresolved and ambiguous edges are always returned in their own "
+        "result sets."
+    ),
 )
 @click.option(
     "--json/--no-json",

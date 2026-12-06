@@ -19,10 +19,13 @@ Step         Delegate
 
 Static impact is not runtime verification
 -----------------------------------------
-Every report states, at the root and in each ranked record, that this is
-navigation evidence only: ``navigation_only: true``,
-``static_impact_only: true``, ``runtime_failure_verified: false``.  A dependency
-path means "this component could be affected", never "this component fails".
+Every report states, at the report root, that this is navigation evidence only:
+``navigation_only: true``, ``static_impact_only: true``,
+``runtime_failure_verified: false``.  The CLI human-readable output repeats the
+same three safety limitations.  Individual ranked records do not repeat all
+three flags: they carry their impact record and confidence limitations, while
+the safety booleans stay at the root.  A dependency path means "this component
+could be affected", never "this component fails".
 
 Determinism
 -----------

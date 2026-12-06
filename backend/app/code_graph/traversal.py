@@ -117,8 +117,11 @@ def traverse(
             combined.  When this limit is hit the result carries ``truncated=True``.
         include_paths: When ``True``, record the complete path of node IDs from
             the start node to each visited node.
-        include_unresolved: When ``True``, include edges whose ``resolution`` is
-            ``UNRESOLVED`` or ``AMBIGUOUS`` in the result sets.
+        include_unresolved: Accepted for API/CLI compatibility and currently not
+            consulted.  Edges are always partitioned by resolution, so edges
+            whose ``resolution`` is ``UNRESOLVED`` or ``AMBIGUOUS`` are always
+            returned in ``unresolved_edges``/``ambiguous_edges`` regardless of
+            this value (see the note in the module docstring).
 
     Returns:
         A ``TraversalResult`` describing what was visited, with provenance
@@ -167,7 +170,9 @@ def traverse(
     # frontier holds node IDs at the current level
     frontier: List[str] = [start_node_id]
 
-    # Accumulators
+    # Accumulators.  ``include_unresolved`` is intentionally not consulted:
+    # every edge is classified below, so unresolved/ambiguous edges always land
+    # in their own result lists.
     traversed_edges: List[TraversedEdge] = []
     unresolved_edges: List[TraversedEdge] = []
     ambiguous_edges: List[TraversedEdge] = []
