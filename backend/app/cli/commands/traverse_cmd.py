@@ -339,8 +339,9 @@ def _traverse_command(
     show_default=True,
     help=(
         "Accepted for compatibility; currently has no filtering effect. "
-        "Unresolved and ambiguous edges are always returned in their own "
-        "result sets."
+        "Eligible unresolved and ambiguous edges encountered during traversal "
+        "are returned in their respective result sets, subject to traversal "
+        "filters, depth, exclusions, and result limits."
     ),
 )
 @click.option(
