@@ -267,6 +267,38 @@ def test_unresolved_and_ambiguous_edges_are_counted(runner, repo, monkeypatch):
     assert f"Ambiguous edges: {len(payload['ambiguous_edges'])}" in result.stdout
 
 
+def test_unresolved_and_ambiguous_edges_appear_without_the_flag(
+    runner, repo, monkeypatch
+):
+    """``--include-unresolved`` is compatibility-only; it filters nothing.
+
+    ``traversal.traverse()`` partitions edges by resolution unconditionally, so
+    omitting the flag (the default) must not hide unresolved/ambiguous results.
+    This guards the documented behaviour against a future accidental "fix".
+    """
+    _stub_builder(monkeypatch, repo, unresolved=1, ambiguous=2)
+
+    without_flag = _invoke(runner, str(repo), "--json")
+    with_flag = _invoke(runner, str(repo), "--json", "--include-unresolved")
+
+    assert without_flag.exit_code == 0, without_flag.stderr
+    assert with_flag.exit_code == 0, with_flag.stderr
+
+    off = json.loads(without_flag.stdout)
+    on = json.loads(with_flag.stdout)
+
+    # The flag selects nothing: the parsed payloads are structurally equivalent.
+    assert off == on
+    assert off["unresolved_edges"]
+    assert off["ambiguous_edges"]
+    assert {edge["resolution"] for edge in off["unresolved_edges"]} == {
+        "unresolved"
+    }
+    assert {edge["resolution"] for edge in off["ambiguous_edges"]} == {
+        "ambiguous"
+    }
+
+
 def test_unresolved_and_ambiguous_edges_appear_in_json(runner, repo, monkeypatch):
     _stub_builder(monkeypatch, repo, unresolved=1, ambiguous=2)
 
