@@ -135,44 +135,59 @@ def _seed_repo_run_finding(
 # TEST 1: Analysis settings validation
 # ============================================================
 
+
 def test_1_analysis_settings():
-    # Valid fast mode + security agent -> 202
-    ok = client.post("/api/v1/analyze", json={
-        "repository_url": "https://github.com/octocat/Hello-World",
-        "mode": "fast",
-        "enabled_agents": ["security"],
-    })
-    valid = ok.status_code == 202
+    from unittest import mock
+    from app.api import routes
 
-    # Invalid mode -> 422
-    bad_mode = client.post("/api/v1/analyze", json={
-        "repository_url": "https://github.com/octocat/Hello-World",
-        "mode": "turbo",
-    })
-    mode_ok = bad_mode.status_code == 422
+    # Validate request handling without launching real background jobs.
+    with mock.patch.object(routes, "start_analysis_job") as start_job:
+        # Valid fast mode + security agent -> 202
+        ok = client.post("/api/v1/analyze", json={
+            "repository_url": "https://github.com/octocat/Hello-World",
+            "mode": "fast",
+            "enabled_agents": ["security"],
+        })
 
-    # Unknown agent -> 422
-    bad_agent = client.post("/api/v1/analyze", json={
-        "repository_url": "https://github.com/octocat/Hello-World",
-        "mode": "deep",
-        "enabled_agents": ["hacker"],
-    })
-    agent_ok = bad_agent.status_code == 422
+        # Invalid mode -> 422
+        bad_mode = client.post("/api/v1/analyze", json={
+            "repository_url": "https://github.com/octocat/Hello-World",
+            "mode": "turbo",
+        })
 
-    # Deep mode with all agents -> 202
-    deep = client.post("/api/v1/analyze", json={
-        "repository_url": "https://github.com/octocat/Hello-World",
-        "mode": "deep",
-        "enabled_agents": ["architecture", "security", "quality", "testing"],
-    })
-    deep_ok = deep.status_code == 202
+        # Unknown agent -> 422
+        bad_agent = client.post("/api/v1/analyze", json={
+            "repository_url": "https://github.com/octocat/Hello-World",
+            "mode": "deep",
+            "enabled_agents": ["hacker"],
+        })
 
-    passed = valid and mode_ok and agent_ok and deep_ok
+        # Deep mode with all agents -> 202
+        deep = client.post("/api/v1/analyze", json={
+            "repository_url": "https://github.com/octocat/Hello-World",
+            "mode": "deep",
+            "enabled_agents": [
+                "architecture", "security", "quality", "testing"
+            ],
+        })
+
+        valid = ok.status_code == 202
+        mode_ok = bad_mode.status_code == 422
+        agent_ok = bad_agent.status_code == 422
+        deep_ok = deep.status_code == 202
+
+        # Both valid requests should enqueue exactly one job each.
+        jobs_queued = start_job.call_count == 2
+
+    passed = valid and mode_ok and agent_ok and deep_ok and jobs_queued
+
     details = (
         "  fast+security -> %d\n  mode=turbo -> %d\n"
-        "  agent=hacker -> %d\n  deep+all -> %d" % (
+        "  agent=hacker -> %d\n  deep+all -> %d\n"
+        "  background jobs queued -> %d" % (
             ok.status_code, bad_mode.status_code,
             bad_agent.status_code, deep.status_code,
+            start_job.call_count,
         )
     )
     return _print(1, "Analysis Settings Validation", passed, details)
