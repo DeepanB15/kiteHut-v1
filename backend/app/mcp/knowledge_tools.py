@@ -260,7 +260,8 @@ class KnowledgeTools:
 
         return self._guard(run)
 
-    def traverse(self,
+    def traverse(
+        self,
         start_node_id: str,
         direction: str = "out",
         depth: int = -1,
@@ -270,94 +271,147 @@ class KnowledgeTools:
         include_paths: bool = False,
         include_unresolved: bool = False,
     ) -> Dict[str, Any]:
-        """Bounded deterministic graph traversal via the CodeGraph engine.
+        """Perform bounded, deterministic, read-only graph traversal.
 
-        Returns a structured result with visited nodes, edges (traversed,
-        unresolved, ambiguous), paths, and provenance information preserved
-        on every edge.
+        Args:
+            start_node_id: Required graph node ID to start traversal from.
+            direction: Traversal direction: out, in, or both.
+            depth: Maximum traversal depth; -1 means unlimited.
+            kinds: Optional comma-separated edge kinds.
+            exclusions: Optional comma-separated node IDs to exclude.
+            max_results: Maximum number of edges to return.
+            include_paths: Include paths to visited nodes.
+            include_unresolved: Retained for traversal API compatibility.
 
-        All parameters are optional with sensible defaults.  The traversal is
-        read-only and preserves all Phase 1 provenance fields.
+        Returns:
+            Structured traversal results, including visited nodes, edges,
+            optional paths, and edge provenance.
         """
         from app.code_graph import CodeGraphBuilder
+        from app.code_graph.models import EdgeKind
         from app.code_graph.traversal import traverse as _traverse
 
-        # In a real implementation, the repository_path would be resolved
-        # from the server context.  For now, we use a best-effort approach.
-        root = str(self.root)
-        try:
-            builder = CodeGraphBuilder(root)
-            build_result = builder.build()
+        def _parse_kinds() -> Optional[set]:
+            """Parse the comma-separated edge-kind filter.
+
+            Whitespace is ignored and entries that are empty are dropped; a
+            value with no usable entries means "all kinds", matching the CLI.
+            An unknown kind is reported with the allowed values instead of
+            surfacing the bare ``EdgeKind`` lookup error.
+            """
+            if not kinds:
+                return None
+            parsed = set()
+            for raw in kinds.split(","):
+                name = raw.strip()
+                if not name:
+                    continue
+                try:
+                    parsed.add(EdgeKind(name))
+                except ValueError:
+                    allowed = ", ".join(kind.value for kind in EdgeKind)
+                    raise ValueError(
+                        f"unknown edge kind '{name}'; choose from: {allowed}"
+                    )
+            return parsed or None
+
+        def _parse_exclusions() -> Optional[set]:
+            if not exclusions:
+                return None
+            return {part.strip() for part in exclusions.split(",") if part.strip()} or None
+
+        def _known_node_ids(graph) -> set:
+            """Node IDs the traversal engine accepts as a start node."""
+            known = {file.id for file in graph.files}
+            known.update(symbol.id for symbol in graph.symbols)
+            repository = getattr(graph, "repository", None)
+            if repository is not None:
+                known.add(repository.repository_id)
+                if getattr(repository, "id", None):
+                    known.add(repository.id)
+            return {node_id for node_id in known if node_id}
+
+        def run() -> Dict[str, Any]:
+            try:
+                builder = CodeGraphBuilder(str(self.root))
+                build_result = builder.build()
+            except Exception as exc:
+                return {
+                    "success": False,
+                    "error": f"Failed to build code graph: {exc}",
+                }
             if build_result.graph is None:
-                return {"success": False, "error": "Failed to build code graph for traversal."}
+                return {
+                    "success": False,
+                    "error": "Failed to build code graph for traversal.",
+                }
             graph = build_result.graph
-        except Exception as exc:
-            return {"success": False, "error": f"Failed to build code graph: {exc}"}
 
-        # Parse kinds filter
-        kinds_set: Optional[set] = None
-        if kinds:
-            from app.code_graph.models import EdgeKind
-            kinds_set = {EdgeKind(k) for k in kinds.split(",")}
+            # The engine returns an empty, successful result for an unknown
+            # start node; the MCP surface (like the CLI) treats it as an error.
+            if start_node_id not in _known_node_ids(graph):
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown start node '{start_node_id}'. Use "
+                        "kitehut_search_symbols or kitehut_overview to find a "
+                        "file or symbol ID."
+                    ),
+                }
 
-        # Parse exclusions
-        exclusions_set: Optional[set] = None
-        if exclusions:
-            exclusions_set = set(exclusions.split(","))
+            try:
+                result = _traverse(
+                    graph,
+                    start_node_id,
+                    direction=direction,
+                    depth=depth,
+                    kinds=_parse_kinds(),
+                    exclusions=_parse_exclusions(),
+                    max_results=max_results,
+                    include_paths=include_paths,
+                    include_unresolved=include_unresolved,
+                )
+            except ValueError as exc:
+                return {"success": False, "error": f"Traversal error: {exc}"}
 
-        try:
-            result = _traverse(
-                graph,
-                start_node_id,
-                direction=direction,
-                depth=depth,
-                kinds=kinds_set,
-                exclusions=exclusions_set,
-                max_results=max_results,
-                include_paths=include_paths,
-                include_unresolved=include_unresolved,
-            )
-        except ValueError as exc:
-            return {"success": False, "error": f"Traversal error: {exc}"}
+            def _edge_summary(te: Any) -> Dict[str, Any]:
+                edge = te.edge
+                return {
+                    "edge_id": edge.id,
+                    "kind": edge.kind.value,
+                    "provenance_kind": edge.provenance_kind.value,
+                    "resolution": edge.resolution.value,
+                    "discovery_method": edge.discovery_method.value,
+                    "source_file": edge.source_file,
+                    "start_line": edge.start_line,
+                    "end_line": edge.end_line,
+                    "start_column": edge.start_column,
+                    "end_column": edge.end_column,
+                    "depth": te.depth,
+                }
 
-        # Build MCP response
-        def _edge_summary(te: Any) -> Dict[str, Any]:
-            e = te.edge
             return {
-                "edge_id": e.id,
-                "kind": e.kind.value,
-                "provenance_kind": e.provenance_kind.value,
-                "resolution": e.resolution.value,
-                "discovery_method": e.discovery_method.value,
-                "source_file": e.source_file,
-                "start_line": e.start_line,
-                "end_line": e.end_line,
-                "start_column": e.start_column,
-                "end_column": e.end_column,
-                "depth": te.depth,
+                "success": True,
+                "data": {
+                    "start_node_id": result.start_node_id,
+                    "visited_nodes": result.visited_nodes,
+                    "traversed_edges": [
+                        _edge_summary(edge) for edge in result.traversed_edges
+                    ],
+                    "unresolved_edges": [
+                        _edge_summary(edge) for edge in result.unresolved_edges
+                    ],
+                    "ambiguous_edges": [
+                        _edge_summary(edge) for edge in result.ambiguous_edges
+                    ],
+                    "paths": list(result.paths or []) if include_paths else [],
+                    "traversal_depth": result.traversal_depth,
+                    "truncated": result.truncated,
+                    "metadata": result.metadata,
+                },
             }
 
-        def _node_summary(nid: str) -> Dict[str, Any]:
-            # Try to identify the node type
-            return {"node_id": nid}
-
-        traversed = [_edge_summary(te) for te in result.traversed_edges]
-        unresolved = [_edge_summary(te) for te in result.unresolved_edges]
-        ambiguous = [_edge_summary(te) for te in result.ambiguous_edges]
-
-        return {
-            "success": True,
-            "data": {
-                "start_node_id": result.start_node_id,
-                "visited_nodes": result.visited_nodes,
-                "traversed_edges": traversed,
-                "unresolved_edges": unresolved,
-                "ambiguous_edges": ambiguous,
-                "traversal_depth": result.traversal_depth,
-                "truncated": result.truncated,
-                "metadata": result.metadata,
-            },
-        }
+        return self._guard(run)
 
 
 #: (mcp tool name, method name, description)

@@ -158,3 +158,143 @@ def test_cli_version_matches_package_version():
     from app import __version__
     r = invoke("--version")
     assert r.exit_code == 0 and __version__ in r.output and "2.0.0" not in r.output
+
+
+# ---- MCP: kitehut_traverse direct tool functions -------------------------------
+def _node_id(repo, name):
+    """Deterministic graph node ID for a symbol, resolved with the real builder."""
+    from app.code_graph import CodeGraphBuilder
+
+    graph = CodeGraphBuilder(str(repo)).build().graph
+    return next(symbol.id for symbol in graph.symbols if symbol.name == name)
+
+
+def _data(response):
+    assert response["success"] is True, response
+    return response["data"]
+
+
+def test_mcp_traverse_direct_is_structured_and_read_only(analyzed):
+    repo, _ = analyzed
+    before = {p: p.read_bytes() for p in repo.rglob("*.py")}
+    start = _node_id(repo, "main")
+
+    response = KnowledgeTools(str(repo)).traverse(start, kinds="calls")
+    data = _data(response)
+
+    assert set(data) == {
+        "start_node_id", "visited_nodes", "traversed_edges", "unresolved_edges",
+        "ambiguous_edges", "paths", "traversal_depth", "truncated", "metadata",
+    }
+    assert data["start_node_id"] == start and start in data["visited_nodes"]
+    assert data["paths"] == [] and data["unresolved_edges"] == [] and data["ambiguous_edges"] == []
+    assert data["traversal_depth"] >= 1 and data["truncated"] is False
+    assert data["traversed_edges"], data
+
+    edge = data["traversed_edges"][0]
+    assert set(edge) == {
+        "edge_id", "kind", "provenance_kind", "resolution", "discovery_method",
+        "source_file", "start_line", "end_line", "start_column", "end_column", "depth",
+    }
+    assert edge["kind"] == "calls" and edge["resolution"] == "resolved"
+    assert edge["provenance_kind"] == "call_site" and edge["discovery_method"] == "extracted"
+    assert edge["source_file"] == "pkg/core.py" and edge["start_line"] >= 1 and edge["depth"] >= 1
+    assert response["duration_ms"] >= 0 and json.loads(json.dumps(response)) == response
+
+    assert before == {p: p.read_bytes() for p in repo.rglob("*.py") if ".kitehut" not in p.parts}
+
+
+def test_mcp_traverse_direct_depth_paths_and_determinism(analyzed):
+    repo, _ = analyzed
+    tools = KnowledgeTools(str(repo))
+    start = _node_id(repo, "main")
+
+    shallow = _data(tools.traverse(start, depth=0, include_paths=True))
+    assert shallow["visited_nodes"] == [start] and shallow["paths"] == []
+    assert shallow["traversed_edges"] == [] and shallow["traversal_depth"] == 0
+
+    deep = _data(tools.traverse(start, include_paths=True))
+    assert deep["paths"] and all(path[0] == start for path in deep["paths"])
+    assert {node for path in deep["paths"] for node in path} == set(deep["visited_nodes"])
+    assert _data(tools.traverse(start, include_paths=True)) == deep
+
+
+def test_mcp_traverse_direct_filters_and_limits(analyzed):
+    repo, _ = analyzed
+    tools = KnowledgeTools(str(repo))
+    start = _node_id(repo, "main")
+    unfiltered = _data(tools.traverse(start))
+
+    # Whitespace is trimmed and empty entries are dropped (an empty filter is no filter).
+    assert _data(tools.traverse(start, kinds=" , ")) == unfiltered
+    calls_only = _data(tools.traverse(start, kinds=" calls , "))["traversed_edges"]
+    assert calls_only and all(edge["kind"] == "calls" for edge in calls_only)
+    assert len(calls_only) < len(unfiltered["traversed_edges"])
+
+    # Node exclusions drop the excluded node from the traversal.
+    engine = _node_id(repo, "Engine")
+    excluded = _data(tools.traverse(start, exclusions=f" {engine} ,"))
+    assert engine not in excluded["visited_nodes"]
+
+    limited = _data(tools.traverse(start, max_results=1))
+    edges = limited["traversed_edges"] + limited["unresolved_edges"] + limited["ambiguous_edges"]
+    assert len(edges) <= 1 and limited["truncated"] is True
+
+
+def test_mcp_traverse_direct_rejects_invalid_input_structurally(analyzed):
+    repo, _ = analyzed
+    tools = KnowledgeTools(str(repo))
+    start = _node_id(repo, "main")
+
+    unknown = tools.traverse("not-a-node-id")
+    assert unknown["success"] is False and "Unknown start node" in unknown["error"]
+
+    invalid_kind = tools.traverse(start, kinds=" calls , bogus ")
+    assert invalid_kind["success"] is False and "unknown edge kind 'bogus'" in invalid_kind["error"]
+    # The message lists the allowed values so the caller can correct the filter.
+    assert "contains, defines, imports, calls" in invalid_kind["error"]
+
+    for bad in ({"direction": "sideways"}, {"depth": -2}, {"max_results": 0}):
+        response = tools.traverse(start, **bad)
+        assert response["success"] is False and "Traversal error" in response["error"]
+
+
+# ---- MCP: kitehut_traverse over real stdio ------------------------------------
+def test_mcp_stdio_traverse_is_available_and_structured(analyzed):
+    """End-to-end traversal through the MCP stdio protocol."""
+    from mcp import ClientSession
+    from mcp.client.stdio import stdio_client
+
+    repo, _ = analyzed
+    start = _node_id(repo, "main")
+    params = _stdio_server_params(repo)
+
+    async def go():
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                tools = (await s.list_tools()).tools
+                ok = await s.call_tool(
+                    "kitehut_traverse",
+                    {"start_node_id": start, "include_paths": True, "kinds": "calls"},
+                )
+                bad = await s.call_tool(
+                    "kitehut_traverse", {"start_node_id": start, "kinds": "not_a_kind"}
+                )
+                return tools, ok, bad
+
+    tools, ok, bad = asyncio.run(asyncio.wait_for(go(), 120))
+    by_name = {tool.name: tool for tool in tools}
+    assert "kitehut_traverse" in by_name
+    schema = by_name["kitehut_traverse"].inputSchema
+    assert schema["required"] == ["start_node_id"]
+    assert schema["properties"]["include_paths"]["default"] is False
+    assert schema["properties"]["depth"]["default"] == -1
+
+    data = _data(json.loads(ok.content[0].text))
+    assert data["start_node_id"] == start and data["paths"]
+    assert data["traversed_edges"] and all(e["kind"] == "calls" for e in data["traversed_edges"])
+    assert all(e["source_file"] and e["resolution"] for e in data["traversed_edges"])
+
+    failed = json.loads(bad.content[0].text)
+    assert failed["success"] is False and "unknown edge kind" in failed["error"]
