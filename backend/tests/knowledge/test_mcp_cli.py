@@ -194,9 +194,11 @@ def test_mcp_traverse_direct_is_structured_and_read_only(analyzed):
     edge = data["traversed_edges"][0]
     assert set(edge) == {
         "edge_id", "kind", "provenance_kind", "resolution", "discovery_method",
-        "source_file", "start_line", "end_line", "start_column", "end_column", "depth",
+        "source_id", "target_id", "source_file", "start_line", "end_line",
+        "start_column", "end_column", "depth",
     }
     assert edge["kind"] == "calls" and edge["resolution"] == "resolved"
+    assert edge["source_id"] == start and edge["target_id"] in data["visited_nodes"]
     assert edge["provenance_kind"] == "call_site" and edge["discovery_method"] == "extracted"
     assert edge["source_file"] == "pkg/core.py" and edge["start_line"] >= 1 and edge["depth"] >= 1
     assert response["duration_ms"] >= 0 and json.loads(json.dumps(response)) == response
@@ -257,6 +259,101 @@ def test_mcp_traverse_direct_rejects_invalid_input_structurally(analyzed):
     for bad in ({"direction": "sideways"}, {"depth": -2}, {"max_results": 0}):
         response = tools.traverse(start, **bad)
         assert response["success"] is False and "Traversal error" in response["error"]
+
+
+# ---- MCP: kitehut_traverse contract details ----------------------------------
+def _file_id(repo, relative_path):
+    from app.code_graph import CodeGraphBuilder
+
+    graph = CodeGraphBuilder(str(repo)).build().graph
+    return next(f.id for f in graph.files if f.relative_path == relative_path)
+
+
+def _stub_resolution_builder(monkeypatch, repo):
+    """Serve the real graph with one CALLS edge unresolved and one IMPORTS edge ambiguous."""
+    from app.code_graph import CodeGraphBuilder
+    from app.code_graph.models import ResolutionKind
+
+    build_result = CodeGraphBuilder(str(repo)).build()
+    graph = build_result.graph
+    calls = next(edge for edge in graph.edges if edge.kind.value == "calls")
+    imports = next(edge for edge in graph.edges if edge.kind.value == "imports")
+    calls.resolution = ResolutionKind.UNRESOLVED
+    imports.resolution = ResolutionKind.AMBIGUOUS
+
+    class _StubBuilder:
+        def __init__(self, _root):
+            pass
+
+        def build(self):
+            return build_result
+
+    import app.code_graph as package
+
+    monkeypatch.setattr(package, "CodeGraphBuilder", _StubBuilder)
+    return graph
+
+
+def test_mcp_traverse_include_unresolved_is_meaningful(analyzed, monkeypatch):
+    repo, _ = analyzed
+    graph = _stub_resolution_builder(monkeypatch, repo)
+    tools = KnowledgeTools(str(repo))
+    main = next(symbol.id for symbol in graph.symbols if symbol.name == "main")
+
+    default = _data(tools.traverse(main, kinds="calls"))
+    assert default["unresolved_edges"] == []
+    assert default["traversed_edges"] == []
+    assert default["visited_nodes"] == [main]
+    assert default["metadata"]["include_unresolved"] is False
+
+    included = _data(tools.traverse(main, kinds="calls", include_unresolved=True))
+    assert included["unresolved_edges"]
+    assert included["unresolved_edges"][0]["resolution"] == "unresolved"
+    assert included["metadata"]["include_unresolved"] is True
+
+
+def test_mcp_traverse_ambiguous_edges_are_always_returned(analyzed, monkeypatch):
+    repo, _ = analyzed
+    graph = _stub_resolution_builder(monkeypatch, repo)
+    tools = KnowledgeTools(str(repo))
+    imports = next(edge for edge in graph.edges if edge.kind.value == "imports")
+
+    payload = _data(tools.traverse(imports.source_id, kinds="imports", depth=1))
+
+    assert payload["ambiguous_edges"]
+    assert all(
+        edge["resolution"] == "ambiguous" for edge in payload["ambiguous_edges"]
+    )
+
+
+def test_mcp_traverse_exact_limit_is_not_truncated(analyzed):
+    repo, _ = analyzed
+    tools = KnowledgeTools(str(repo))
+    start = _node_id(repo, "main")
+
+    complete = _data(tools.traverse(start, kinds="calls"))
+    total = len(complete["traversed_edges"])
+    assert total >= 1 and complete["truncated"] is False
+
+    exact = _data(tools.traverse(start, kinds="calls", max_results=total))
+    assert len(exact["traversed_edges"]) == total
+    assert exact["truncated"] is False
+
+
+def test_mcp_traverse_both_direction_follows_incoming(analyzed):
+    repo, _ = analyzed
+    util_file = _file_id(repo, "pkg/util.py")
+    core_file = _file_id(repo, "pkg/core.py")
+
+    payload = _data(
+        KnowledgeTools(str(repo)).traverse(
+            util_file, direction="both", kinds="imports", depth=1
+        )
+    )
+
+    # pkg/core.py imports pkg/util.py, so `both` must reach the importer.
+    assert core_file in payload["visited_nodes"]
+    assert payload["traversal_depth"] == 1
 
 
 # ---- MCP: kitehut_traverse over real stdio ------------------------------------

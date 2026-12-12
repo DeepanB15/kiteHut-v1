@@ -12,6 +12,7 @@ Legend: **IMPLEMENTED** works and is covered by tests · **PARTIALLY IMPLEMENTED
 | Deterministic graph JSON + validation | IMPLEMENTED | |
 | Graph queries (symbol lookup, callers/callees, imports/dependents) | IMPLEMENTED | |
 | Dependency impact analysis (`impacted_files`, `impacted_symbols`) | IMPLEMENTED (library API) | bounded reverse traversal over resolved edges; **no CLI/MCP command exposes it yet** |
+| Bounded graph traversal (`kitehut traverse`, `kitehut_traverse`) | IMPLEMENTED | direction, depth, edge-kind filter, exclusions, combined `max_results`, paths, provenance; exact truncation semantics and unresolved/ambiguous edge contracts documented in `docs/integrations/MCP.md` |
 | Circular dependency detection (`import_cycles`) | IMPLEMENTED (library API) | SCC over resolved IMPORTS edges; members + edge source locations; **no CLI/MCP command exposes it yet** |
 | `.kitehut/` generation, atomic writes, ownership marker | IMPLEMENTED | |
 | Markdown knowledge (INDEX, architecture, module and symbol pages) | IMPLEMENTED | page caps on large repos |
@@ -20,7 +21,7 @@ Legend: **IMPLEMENTED** works and is covered by tests · **PARTIALLY IMPLEMENTED
 | Smart context (ranking, de-dup, token budget, freshness check) | IMPLEMENTED | lexical + graph; token counts are `chars/4` estimates |
 | Evidence collection + verification | IMPLEMENTED | reuses existing verification engine; explicit `VERIFIED`/`UNVERIFIED`/`STALE`/`INSUFFICIENT_EVIDENCE`/`NOT_FOUND` verdict alongside the compatible `status` |
 | Secret redaction of served snippets | PARTIALLY IMPLEMENTED | heuristic patterns only |
-| CLI (`analyze graph knowledge visualize refresh status context evidence mcp`) | IMPLEMENTED | |
+| CLI (`analyze graph knowledge visualize refresh status context evidence traverse mcp`) | IMPLEMENTED | |
 | Benchmark script | IMPLEMENTED | token-savings comparison PENDING |
 
 ## Integrations

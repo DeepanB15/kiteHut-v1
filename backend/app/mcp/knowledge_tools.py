@@ -281,55 +281,22 @@ class KnowledgeTools:
             exclusions: Optional comma-separated node IDs to exclude.
             max_results: Maximum number of edges to return.
             include_paths: Include paths to visited nodes.
-            include_unresolved: Retained for traversal API compatibility.
+            include_unresolved: Include unresolved edges. Off by default;
+                unresolved edges are then omitted and not traversed through.
+                Ambiguous edges are always returned in their own list.
 
         Returns:
             Structured traversal results, including visited nodes, edges,
-            optional paths, and edge provenance.
+            optional paths, and edge provenance. ``data.truncated`` is true
+            only when an eligible edge was actually omitted by ``max_results``.
         """
         from app.code_graph import CodeGraphBuilder
-        from app.code_graph.models import EdgeKind
-        from app.code_graph.traversal import traverse as _traverse
-
-        def _parse_kinds() -> Optional[set]:
-            """Parse the comma-separated edge-kind filter.
-
-            Whitespace is ignored and entries that are empty are dropped; a
-            value with no usable entries means "all kinds", matching the CLI.
-            An unknown kind is reported with the allowed values instead of
-            surfacing the bare ``EdgeKind`` lookup error.
-            """
-            if not kinds:
-                return None
-            parsed = set()
-            for raw in kinds.split(","):
-                name = raw.strip()
-                if not name:
-                    continue
-                try:
-                    parsed.add(EdgeKind(name))
-                except ValueError:
-                    allowed = ", ".join(kind.value for kind in EdgeKind)
-                    raise ValueError(
-                        f"unknown edge kind '{name}'; choose from: {allowed}"
-                    )
-            return parsed or None
-
-        def _parse_exclusions() -> Optional[set]:
-            if not exclusions:
-                return None
-            return {part.strip() for part in exclusions.split(",") if part.strip()} or None
-
-        def _known_node_ids(graph) -> set:
-            """Node IDs the traversal engine accepts as a start node."""
-            known = {file.id for file in graph.files}
-            known.update(symbol.id for symbol in graph.symbols)
-            repository = getattr(graph, "repository", None)
-            if repository is not None:
-                known.add(repository.repository_id)
-                if getattr(repository, "id", None):
-                    known.add(repository.id)
-            return {node_id for node_id in known if node_id}
+        from app.code_graph.traversal import (
+            UnknownNodeError,
+            parse_edge_kinds,
+            parse_node_exclusions,
+            traverse as _traverse,
+        )
 
         def run() -> Dict[str, Any]:
             try:
@@ -347,30 +314,27 @@ class KnowledgeTools:
                 }
             graph = build_result.graph
 
-            # The engine returns an empty, successful result for an unknown
-            # start node; the MCP surface (like the CLI) treats it as an error.
-            if start_node_id not in _known_node_ids(graph):
-                return {
-                    "success": False,
-                    "error": (
-                        f"Unknown start node '{start_node_id}'. Use "
-                        "kitehut_search_symbols or kitehut_overview to find a "
-                        "file or symbol ID."
-                    ),
-                }
-
             try:
                 result = _traverse(
                     graph,
                     start_node_id,
                     direction=direction,
                     depth=depth,
-                    kinds=_parse_kinds(),
-                    exclusions=_parse_exclusions(),
+                    kinds=parse_edge_kinds(kinds),
+                    exclusions=parse_node_exclusions(exclusions),
                     max_results=max_results,
                     include_paths=include_paths,
                     include_unresolved=include_unresolved,
                 )
+            except UnknownNodeError as exc:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown start node '{exc.node_id}'. Use "
+                        "kitehut_search_symbols or kitehut_overview to find a "
+                        "file or symbol ID."
+                    ),
+                }
             except ValueError as exc:
                 return {"success": False, "error": f"Traversal error: {exc}"}
 
@@ -382,6 +346,8 @@ class KnowledgeTools:
                     "provenance_kind": edge.provenance_kind.value,
                     "resolution": edge.resolution.value,
                     "discovery_method": edge.discovery_method.value,
+                    "source_id": edge.source_id,
+                    "target_id": edge.target_id,
                     "source_file": edge.source_file,
                     "start_line": edge.start_line,
                     "end_line": edge.end_line,

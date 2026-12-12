@@ -20,61 +20,25 @@ from app.cli.ui import (
     print_header,
     print_info,
 )
-from app.code_graph import CodeGraph, CodeGraphBuilder, EdgeKind
-from app.code_graph.traversal import traverse, TraversalResult
+from app.code_graph import CodeGraph, CodeGraphBuilder
+from app.code_graph.traversal import (
+    UnknownNodeError,
+    parse_edge_kinds,
+    parse_node_exclusions,
+    traverse,
+    TraversalResult,
+)
 
 EXIT_OK = 0
 EXIT_TRAVERSAL_ERROR = 1
 
 
-def _clamp(value: Optional[int], default: int, low: int, high: int) -> int:
-    try:
-        return max(low, min(high, int(value if value is not None else default)))
-    except (TypeError, ValueError):
-        return default
-
-
 def _parse_kinds(kinds: Optional[str]) -> Optional[set]:
-    """Parse a comma-separated ``--kinds`` value into a set of ``EdgeKind``.
-
-    An unknown kind is a usage error (exit code 2 via ``click.BadParameter``)
-    rather than a traceback.
-    """
-    if not kinds:
-        return None
-
-    parsed: set = set()
-    for raw in kinds.split(","):
-        name = raw.strip()
-        if not name:
-            continue
-        try:
-            parsed.add(EdgeKind(name))
-        except ValueError:
-            allowed = ", ".join(kind.value for kind in EdgeKind)
-            raise click.BadParameter(
-                f"unknown edge kind '{name}' (choose from: {allowed})",
-                param_hint="--kinds",
-            )
-    return parsed or None
-
-
-def _parse_exclusions(exclusions: Optional[str]) -> Optional[set]:
-    if not exclusions:
-        return None
-    parsed = {part.strip() for part in exclusions.split(",") if part.strip()}
-    return parsed or None
-
-
-def _known_node_ids(graph: CodeGraph) -> set:
-    """All node IDs the traversal engine considers valid."""
-    ids = {file.id for file in graph.files}
-    ids.update(symbol.id for symbol in graph.symbols)
-    if graph.repository:
-        ids.add(graph.repository.repository_id)
-        if graph.repository.id:
-            ids.add(graph.repository.id)
-    return {node_id for node_id in ids if node_id}
+    """Adapt the shared edge-kind parser to click's usage-error convention."""
+    try:
+        return parse_edge_kinds(kinds)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--kinds")
 
 
 def _find_start_node(graph: CodeGraph) -> Optional[str]:
@@ -202,7 +166,7 @@ def _traverse_command(
     root = Path(repository_path).resolve()
 
     kinds_set = _parse_kinds(kinds)
-    exclusions_set = _parse_exclusions(exclusions)
+    exclusions_set = parse_node_exclusions(exclusions)
 
     try:
         builder = CodeGraphBuilder(str(root))
@@ -216,20 +180,12 @@ def _traverse_command(
         print_error("Failed to build code graph; no graph available for traversal.")
         sys.exit(EXIT_TRAVERSAL_ERROR)
 
-    known_ids = _known_node_ids(graph)
     start_id = start_node or _find_start_node(graph)
 
     if start_id is None:
         print_error(
             "Could not determine a start node. Pass a start_node argument "
             "(a repository, file or symbol ID)."
-        )
-        sys.exit(EXIT_TRAVERSAL_ERROR)
-
-    if start_id not in known_ids:
-        print_error(
-            f"Unknown start node '{start_id}'. Use `kitehut graph` or "
-            f"`kitehut search` to find a file or symbol ID."
         )
         sys.exit(EXIT_TRAVERSAL_ERROR)
 
@@ -245,6 +201,12 @@ def _traverse_command(
             include_paths=include_paths,
             include_unresolved=include_unresolved,
         )
+    except UnknownNodeError as exc:
+        print_error(
+            f"Unknown start node '{exc.node_id}'. Use `kitehut graph` or "
+            f"`kitehut search` to find a file or symbol ID."
+        )
+        sys.exit(EXIT_TRAVERSAL_ERROR)
     except ValueError as exc:
         print_error(f"Traversal error: {exc}")
         sys.exit(EXIT_TRAVERSAL_ERROR)
@@ -321,8 +283,9 @@ def _traverse_command(
     default=1000,
     show_default=True,
     help=(
-        "Hard bound on total edges returned. When hit, result carries "
-        "truncated=true."
+        "Hard bound on the combined edges returned across traversed, "
+        "unresolved and ambiguous results. truncated=true only when an "
+        "eligible edge was actually omitted."
     ),
 )
 @click.option(
@@ -338,10 +301,10 @@ def _traverse_command(
     default=False,
     show_default=True,
     help=(
-        "Accepted for compatibility; currently has no filtering effect. "
-        "Eligible unresolved and ambiguous edges encountered during traversal "
-        "are returned in their respective result sets, subject to traversal "
-        "filters, depth, exclusions, and result limits."
+        "Include unresolved edges in the result. Off by default: unresolved "
+        "edges are omitted entirely (not returned, not traversed through, and "
+        "not counted against --max-results). Ambiguous edges are always "
+        "returned in their own result set."
     ),
 )
 @click.option(

@@ -149,6 +149,68 @@ def test_max_results_truncation_is_reported(runner, repo):
     assert total <= 2
 
 
+def test_exact_limit_is_not_reported_as_truncation(runner, repo):
+    """Returning exactly --max-results edges is not truncation."""
+    # The fixture repository has three files, i.e. exactly three
+    # repository -> file `contains` edges at depth 1.
+    exact = _invoke(
+        runner,
+        str(repo),
+        "--depth",
+        "1",
+        "--kinds",
+        "contains",
+        "--max-results",
+        "3",
+        "--json",
+    )
+    assert exact.exit_code == 0, exact.stderr
+    payload = json.loads(exact.stdout)
+    assert len(payload["traversed_edges"]) == 3
+    assert payload["truncated"] is False
+
+    short = _invoke(
+        runner,
+        str(repo),
+        "--depth",
+        "1",
+        "--kinds",
+        "contains",
+        "--max-results",
+        "2",
+        "--json",
+    )
+    assert short.exit_code == 0, short.stderr
+    capped = json.loads(short.stdout)
+    assert len(capped["traversed_edges"]) == 2
+    assert capped["truncated"] is True
+
+
+def test_both_direction_follows_incoming_edges(runner, repo):
+    graph = _build(repo)
+    b_file = next(f.id for f in graph.files if f.relative_path == "pkg/b.py")
+    a_file = next(f.id for f in graph.files if f.relative_path == "pkg/a.py")
+
+    payload = json.loads(
+        _invoke(
+            runner,
+            str(repo),
+            b_file,
+            "--direction",
+            "both",
+            "--kinds",
+            "imports",
+            "--depth",
+            "1",
+            "--json",
+        ).stdout
+    )
+
+    # pkg/a.py imports pkg/b.py, so `both` must reach the importer.
+    assert a_file in payload["visited_nodes"]
+    assert payload["traversal_depth"] == 1
+
+
 # ---------------------------------------------------------------------------
 # Invalid node
 # ---------------------------------------------------------------------------
@@ -267,14 +329,14 @@ def test_unresolved_and_ambiguous_edges_are_counted(runner, repo, monkeypatch):
     assert f"Ambiguous edges: {len(payload['ambiguous_edges'])}" in result.stdout
 
 
-def test_unresolved_and_ambiguous_edges_appear_without_the_flag(
+def test_include_unresolved_flag_controls_only_unresolved_edges(
     runner, repo, monkeypatch
 ):
-    """``--include-unresolved`` is compatibility-only; it filters nothing.
+    """The flag is meaningful: unresolved edges need it; ambiguous ones do not.
 
-    ``traversal.traverse()`` partitions edges by resolution unconditionally, so
-    omitting the flag (the default) must not hide unresolved/ambiguous results.
-    This guards the documented behaviour against a future accidental "fix".
+    ``--include-unresolved`` is off by default, so unresolved edges are omitted
+    from the payload.  Ambiguous edges have an independent contract and are
+    always returned in ``ambiguous_edges``.
     """
     _stub_builder(monkeypatch, repo, unresolved=1, ambiguous=2)
 
@@ -287,16 +349,18 @@ def test_unresolved_and_ambiguous_edges_appear_without_the_flag(
     off = json.loads(without_flag.stdout)
     on = json.loads(with_flag.stdout)
 
-    # The flag selects nothing: the parsed payloads are structurally equivalent.
-    assert off == on
-    assert off["unresolved_edges"]
+    # Unresolved edges require the flag; ambiguous edges never do.
+    assert off["unresolved_edges"] == []
     assert off["ambiguous_edges"]
-    assert {edge["resolution"] for edge in off["unresolved_edges"]} == {
-        "unresolved"
-    }
     assert {edge["resolution"] for edge in off["ambiguous_edges"]} == {
         "ambiguous"
     }
+
+    assert on["unresolved_edges"]
+    assert {edge["resolution"] for edge in on["unresolved_edges"]} == {
+        "unresolved"
+    }
+    assert on["ambiguous_edges"] == off["ambiguous_edges"]
 
 
 def test_unresolved_and_ambiguous_edges_appear_in_json(runner, repo, monkeypatch):
