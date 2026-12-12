@@ -7,8 +7,9 @@ Legend: **IMPLEMENTED** works and is covered by tests · **PARTIALLY IMPLEMENTED
 | Feature | Status | Notes |
 |---|---|---|
 | Python file/symbol discovery (classes, functions, methods) | IMPLEMENTED | `.py` only |
-| Resolved imports (in-repository) | IMPLEMENTED | third-party/unresolved imports are counted |
+| Resolved imports (in-repository) | IMPLEMENTED | third-party/unresolved imports are recorded, not treated as broken local imports |
 | Resolved calls | IMPLEMENTED (conservative) | same-file, imported functions (incl. `as` aliases and relative imports), `self`/`cls` methods, module-qualified (`mod.f()`) and same-file `Class.method()`; ambiguous/dynamic calls stay unresolved with diagnostics |
+| Relationship certainty model | IMPLEMENTED | every import/call observation is stored as a `resolved`, `ambiguous`, `unresolved`, `external` or `dynamic` record with source span, original target expression, candidate targets and a machine-readable reason |
 | Deterministic graph JSON + validation | IMPLEMENTED | |
 | Graph queries (symbol lookup, callers/callees, imports/dependents) | IMPLEMENTED | |
 | Dependency impact analysis (`impacted_files`, `impacted_symbols`) | IMPLEMENTED (library API) | bounded reverse traversal over resolved edges; **no CLI/MCP command exposes it yet** |
@@ -23,6 +24,28 @@ Legend: **IMPLEMENTED** works and is covered by tests · **PARTIALLY IMPLEMENTED
 | Secret redaction of served snippets | PARTIALLY IMPLEMENTED | heuristic patterns only |
 | CLI (`analyze graph knowledge visualize refresh status context evidence traverse mcp`) | IMPLEMENTED | |
 | Benchmark script | IMPLEMENTED | token-savings comparison PENDING |
+
+## Relationship certainty
+
+Graph edges are facts: they only connect two uniquely identified nodes. Uncertain
+relationships are stored separately in `CodeGraph.relationships` as
+`RelationshipObservation` records, so they survive graph construction and
+serialization without becoming edges.
+
+| State | Meaning |
+|---|---|
+| `resolved` | Exactly one in-repository target was identified. A graph edge is also created. |
+| `ambiguous` | At least two candidate targets exist. The candidates and the source span are preserved; no edge is created. |
+| `unresolved` | A relationship was detected but no target could be identified (for example a shadowed callee or a missing name in an existing module). |
+| `external` | The target is outside the indexed repository (third-party or standard-library import). This is not a broken local import. |
+| `dynamic` | `__import__` / `importlib.import_module` target: static analysis cannot resolve it. |
+
+Records keep the source file, line and column span, source hash, original
+target expression, candidate IDs, resolution method and reason code. There are
+no numeric confidence scores: the state is the certainty. `kitehut_find_callers`
+and `kitehut_find_callees` report confirmed, potential and unresolved references
+separately; impact analysis reports uncertain relationships at changed files as
+unknown impacts and never as confirmed dependency paths.
 
 ## Integrations
 | Feature | Status | Notes |

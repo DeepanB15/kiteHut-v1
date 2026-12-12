@@ -40,6 +40,8 @@ from app.code_graph.models import (
     GraphEdge,
     ImportReference,
     ProvenanceKind,
+    RelationshipObservation,
+    RelationshipResolution,
     ResolutionKind,
     SourceFile,
     SymbolDeclaration,
@@ -67,11 +69,13 @@ class RelationshipExtractionResult:
         unresolved_imports: list[GraphDiagnostic],
         unresolved_calls: list[GraphDiagnostic],
         diagnostics: list[GraphDiagnostic] | None = None,
+        relationships: list[RelationshipObservation] | None = None,
     ) -> None:
         self.edges = edges
         self.unresolved_imports = unresolved_imports
         self.unresolved_calls = unresolved_calls
         self.diagnostics = diagnostics or []
+        self.relationships = relationships or []
 
     def model_validate(self) -> None:
         """Basic validation; the GraphEdge model validators are the source of truth."""
@@ -313,6 +317,7 @@ def _from_import_base_module(
 
 def _extract_imports_from_source(
     source_file: SourceFile,
+    dynamic_sink: Optional[list[tuple]] = None,
 ) -> tuple[list[ImportReference], list[GraphDiagnostic]]:
     """Parse ``import`` and ``from ... import`` statements from Python source.
 
@@ -321,6 +326,11 @@ def _extract_imports_from_source(
     functions, classes, conditional blocks, etc. are all captured.  AST
     UTF-8 byte offsets are converted into 1-based character columns using the
     corresponding source line.
+
+    When ``dynamic_sink`` is supplied, dynamic-import calls encountered in the
+    same AST walk are appended to it as
+    ``(expression, start_line, end_line, start_column, end_column)``.  They are
+    recorded, never resolved.
     """
     raw = source_file.content
     rel_path = source_file.relative_path
@@ -390,6 +400,46 @@ def _extract_imports_from_source(
                         )
                     )
 
+        # --- __import__(...), importlib.import_module(...) ---
+        elif isinstance(node, ast.Call):
+            if dynamic_sink is None:
+                continue
+            try:
+                detected = _call_expression_for_detection(node.func)
+            except Exception:
+                continue
+            if detected not in _DYNAMIC_IMPORT_CALLS:
+                continue
+            try:
+                start_line = node.lineno
+                end_line = getattr(node, "end_lineno", start_line)
+                start_column = column(
+                    node, start_line, getattr(node, "col_offset", 0)
+                )
+                end_column = node_end_column(node, end_line)
+                validate_source_span(
+                    start_line,
+                    end_line,
+                    start_column,
+                    end_column,
+                    require_columns=True,
+                    required=True,
+                )
+            except (ValueError, TypeError):
+                continue
+            try:
+                expression = ast.unparse(node.func)
+            except Exception:
+                expression = detected
+            if node.args:
+                try:
+                    expression = f"{expression}({ast.unparse(node.args[0])})"
+                except Exception:
+                    expression = f"{expression}(...)"
+            dynamic_sink.append(
+                (expression, start_line, end_line, start_column, end_column)
+            )
+
         # --- from package import item, from . import helpers, etc. ---
         elif isinstance(node, ast.ImportFrom):
             # One ImportReference per ImportFrom statement (all imported names
@@ -441,8 +491,14 @@ def _resolve_imports_to_edges(
     declarations_by_file: dict[str, list[SymbolDeclaration]],
     repository_id: str,
     source_files: list[SourceFile],
+    observations: Optional[list[RelationshipObservation]] = None,
 ) -> tuple[list[GraphEdge], list[GraphDiagnostic]]:
     """Resolve ``ImportReference`` entries into ``IMPORTS`` edges.
+
+    When ``observations`` is supplied, one :class:`RelationshipObservation`
+    is appended per detected import relationship (resolved, ambiguous,
+    unresolved or external), so uncertainty survives graph construction.
+    Edges are still created only for uniquely resolved internal targets.
 
     Rules:
 
@@ -544,18 +600,61 @@ def _resolve_imports_to_edges(
         resolved: list[str] = []
         ambiguous: list[str] = []
         unresolved: list[str] = []
+        outcomes: list[dict] = []
+
+        def _from_expression(name: Optional[str] = None, *, star: bool = False) -> str:
+            module = ir.module or ""
+            source = ("." * ir.level + module) if ir.level > 0 else module
+            if star:
+                return f"from {source} import *"
+            return f"from {source} import {name}" if name is not None else source
+
+        def _outcome(
+            expression: str,
+            state: str,
+            paths: list[str],
+            *,
+            reason: Optional[str] = None,
+            detail: str = "",
+            method: Optional[str] = None,
+            extra: Optional[dict] = None,
+        ) -> None:
+            outcomes.append(
+                {
+                    "expression": expression,
+                    "state": state,
+                    "paths": sorted(set(paths)),
+                    "reason": reason,
+                    "detail": detail,
+                    "method": method,
+                    "extra": extra or {},
+                }
+            )
 
         def _resolve_name(name: str) -> None:
             if name == "*":
                 return
+            expression = _from_expression(name)
             submodule = f"{base_module}.{name}" if base_module else name
             submodule_paths = index.candidates(submodule)
             if len(submodule_paths) == 1:
                 if submodule_paths[0] not in resolved:
                     resolved.append(submodule_paths[0])
+                _outcome(expression, "resolved", submodule_paths, method="submodule")
                 return
             if len(submodule_paths) > 1:
                 ambiguous.append(name)
+                _outcome(
+                    expression,
+                    "ambiguous",
+                    submodule_paths,
+                    reason="multiple_modules",
+                    detail=(
+                        f"'{submodule}' matches {len(submodule_paths)} "
+                        "repository files"
+                    ),
+                    method="submodule",
+                )
                 return
             if base_module:
                 base_paths = index.candidates(base_module)
@@ -564,19 +663,59 @@ def _resolve_imports_to_edges(
                     if _module_binds_name(base_path, name):
                         if base_path not in resolved:
                             resolved.append(base_path)
+                        _outcome(
+                            expression, "resolved", base_paths, method="symbol"
+                        )
                         return
                     # Module exists in repo but does not bind the name → unresolved.
                     unresolved.append(name)
+                    _outcome(
+                        expression,
+                        "unresolved",
+                        [],
+                        reason="name_not_bound",
+                        detail=(
+                            f"module '{base_module}' exists in the repository "
+                            f"but does not bind '{name}' at module level"
+                        ),
+                        method="symbol",
+                    )
                     return
                 if len(base_paths) > 1:
                     ambiguous.append(name)
+                    _outcome(
+                        expression,
+                        "ambiguous",
+                        base_paths,
+                        reason="multiple_modules",
+                        detail=(
+                            f"base module '{base_module}' matches "
+                            f"{len(base_paths)} repository files"
+                        ),
+                        method="symbol",
+                    )
                     return
                 # base_module exists but has 0 candidates → external package.
                 # Do not emit unresolved diagnostic for external modules.
+                _outcome(
+                    expression,
+                    "external",
+                    [],
+                    reason="external_dependency",
+                    detail=(
+                        f"'{base_module}' is outside the indexed repository"
+                    ),
+                )
                 return
             # base_module is empty/None → top-level import from outside the
-            # scanned repository; silently skip (this covers ``import requests``).
-            return
+            # scanned repository; this covers ``import requests``.
+            _outcome(
+                expression,
+                "external",
+                [],
+                reason="external_dependency",
+                detail=f"'{submodule}' is outside the indexed repository",
+            )
 
         plain_import = (
             ir.level == 0
@@ -586,29 +725,168 @@ def _resolve_imports_to_edges(
 
         if plain_import:
             base_paths = index.candidates(ir.module or "")
+            expression = ir.module or ""
             if len(base_paths) == 1:
                 resolved.append(base_paths[0])
+                _outcome(expression, "resolved", base_paths, method="module")
             elif len(base_paths) > 1:
                 ambiguous.append(ir.module)
-            # If base_paths is empty (external module), silently skip —
-            # the import target is outside the repository.
+                _outcome(
+                    expression,
+                    "ambiguous",
+                    base_paths,
+                    reason="multiple_modules",
+                    detail=(
+                        f"'{expression}' matches {len(base_paths)} repository files"
+                    ),
+                    method="module",
+                )
             else:
-                pass
+                # External module: record the fact, create no edge.
+                _outcome(
+                    expression,
+                    "external",
+                    [],
+                    reason="external_dependency",
+                    detail=f"'{expression}' is outside the indexed repository",
+                )
+        elif ir.imported_names == ["*"]:
+            base_paths = index.candidates(base_module or "")
+            expression = _from_expression(star=True)
+            if len(base_paths) == 1:
+                resolved.append(base_paths[0])
+                _outcome(
+                    expression,
+                    "resolved",
+                    base_paths,
+                    method="star_import",
+                    extra={"star": True},
+                )
+            elif len(base_paths) > 1:
+                ambiguous.append(base_module or "*")
+                _outcome(
+                    expression,
+                    "ambiguous",
+                    base_paths,
+                    reason="multiple_modules",
+                    detail=(
+                        f"base module '{base_module}' matches "
+                        f"{len(base_paths)} repository files"
+                    ),
+                    method="star_import",
+                    extra={"star": True},
+                )
+            elif ir.level > 0:
+                unresolved.append("*")
+                _outcome(
+                    expression,
+                    "unresolved",
+                    [],
+                    reason="relative_import_target_missing",
+                    detail=(
+                        f"relative package '{base_module}' does not exist "
+                        "in the repository"
+                    ),
+                    method="star_import",
+                    extra={"star": True},
+                )
+            else:
+                _outcome(
+                    expression,
+                    "external",
+                    [],
+                    reason="external_dependency",
+                    detail=(
+                        f"'{base_module}' is outside the indexed repository"
+                    ),
+                    method="star_import",
+                    extra={"star": True},
+                )
         elif ir.imported_names:
             for name in ir.imported_names:
                 _resolve_name(name)
         elif base_module:
             base_paths = index.candidates(base_module)
+            expression = _from_expression()
             if len(base_paths) == 1:
                 resolved.append(base_paths[0])
+                _outcome(expression, "resolved", base_paths, method="module")
             elif len(base_paths) > 1:
                 ambiguous.append(base_module)
-            # If base_paths is empty (external module), silently skip.
+                _outcome(
+                    expression,
+                    "ambiguous",
+                    base_paths,
+                    reason="multiple_modules",
+                    detail=(
+                        f"'{base_module}' matches {len(base_paths)} "
+                        "repository files"
+                    ),
+                    method="module",
+                )
             else:
-                pass
+                _outcome(
+                    expression,
+                    "external" if ir.level == 0 else "unresolved",
+                    [],
+                    reason=(
+                        "external_dependency"
+                        if ir.level == 0
+                        else "relative_import_target_missing"
+                    ),
+                    detail=(
+                        f"'{base_module}' is outside the indexed repository"
+                        if ir.level == 0
+                        else f"relative package '{base_module}' does not exist "
+                        "in the repository"
+                    ),
+                    method="module",
+                )
         else:
             # No module to resolve; nothing to do.
             pass
+
+        if observations is not None:
+            source_file_id = compute_file_id(repository_id, ir.relative_path)
+            for item in outcomes:
+                state = RelationshipResolution(item["state"])
+                target_ids = [
+                    compute_file_id(repository_id, path)
+                    for path in item["paths"]
+                ]
+                observations.append(
+                    RelationshipObservation(
+                        repository_id=repository_id,
+                        kind="imports",
+                        resolution=state,
+                        source_id=source_file_id,
+                        relative_path=ir.relative_path,
+                        target_expression=item["expression"],
+                        target_id=(
+                            target_ids[0]
+                            if state == RelationshipResolution.RESOLVED
+                            else None
+                        ),
+                        candidate_ids=(
+                            target_ids
+                            if state == RelationshipResolution.AMBIGUOUS
+                            else []
+                        ),
+                        start_line=ir.start_line,
+                        end_line=ir.end_line,
+                        start_column=ir.start_column,
+                        end_column=ir.end_column,
+                        source_hash=ir.source_hash,
+                        reason=item["reason"],
+                        detail=item["detail"] or None,
+                        resolution_method=item["method"],
+                        metadata={
+                            "imported_names": list(ir.imported_names),
+                            "level": ir.level,
+                            **item["extra"],
+                        },
+                    )
+                )
 
         if unresolved:
             diagnostics.append(
@@ -665,6 +943,57 @@ def _resolve_imports_to_edges(
                 )
 
     return edges, diagnostics
+
+
+_DYNAMIC_IMPORT_CALLS = frozenset(
+    {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__"}
+)
+
+
+def _dynamic_import_observations(
+    source_file: SourceFile,
+    raw_calls: list[tuple],
+    repository_id: str,
+) -> list[RelationshipObservation]:
+    """Build dynamic-import records from the import-extraction AST walk.
+
+    Static analysis cannot prove the target of a dynamic import.  The
+    relationship is preserved with its original expression and source
+    location instead of being dropped or guessed.
+    """
+    source_file_id = compute_file_id(repository_id, source_file.relative_path)
+    return [
+        RelationshipObservation(
+            repository_id=repository_id,
+            kind="imports",
+            resolution=RelationshipResolution.DYNAMIC,
+            source_id=source_file_id,
+            relative_path=source_file.relative_path,
+            target_expression=expression,
+            start_line=start_line,
+            end_line=end_line,
+            start_column=start_column,
+            end_column=end_column,
+            source_hash=source_file.content_hash,
+            reason="dynamic_import",
+            detail=(
+                "Dynamic import target is computed at runtime; static "
+                "analysis cannot resolve it."
+            ),
+            resolution_method="dynamic",
+        )
+        for expression, start_line, end_line, start_column, end_column in raw_calls
+    ]
+
+
+def _call_expression_for_detection(func: ast.AST) -> str:
+    """Dotted name of a call target, for the dynamic-import allowlist."""
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        prefix = _call_expression_for_detection(func.value)
+        return f"{prefix}.{func.attr}" if prefix else func.attr
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -1305,6 +1634,7 @@ class _CallTarget:
     confidence: str = "high"
     ambiguous: bool = False
     detail: str = ""
+    candidates: tuple[SymbolDeclaration, ...] = ()
 
 
 def _import_bindings(import_refs: list[ImportReference]) -> Dict[str, _ImportBindings]:
@@ -1412,6 +1742,7 @@ def _resolve_same_file_call(
                 f"{len(candidates)} same-file declarations named '{callee}' "
                 "visible in the caller's lexical scope"
             ),
+            candidates=tuple(candidates),
         )
     return _CallTarget(None, via="same_file")
 
@@ -1429,11 +1760,19 @@ def _resolve_imported_call(
     base, original = binding
     paths = module_index.candidates(base)
     if len(paths) != 1:
+        # Candidates are the declarations the name could reach in every
+        # candidate module, so ambiguity is reported with real targets.
+        cross_file: list[SymbolDeclaration] = []
+        for path in paths:
+            cross_file.extend(
+                _module_level_declarations(decls_by_file, path, original)
+            )
         return _CallTarget(
             None,
             via="import",
             ambiguous=len(paths) > 1,
             detail=f"imported module '{base}' matches {len(paths)} repository files",
+            candidates=tuple(cross_file),
         )
     found = _module_level_declarations(decls_by_file, paths[0], original)
     if len(found) == 1:
@@ -1445,6 +1784,7 @@ def _resolve_imported_call(
         detail=(
             f"{len(found)} module-level declarations named '{original}' in '{base}'"
         ),
+        candidates=tuple(found),
     )
 
 
@@ -1481,6 +1821,7 @@ def _resolve_attribute_call(
                         f"{len(methods)} methods named '{callee}' in "
                         f"'{cls_decl.qualified_name}'"
                     ),
+                    candidates=tuple(methods),
                 )
         return _CallTarget(None, via=f"{parts[0]}_method")
 
@@ -1508,13 +1849,20 @@ def _resolve_attribute_call(
                 via="module_qualified",
                 ambiguous=len(found) > 1,
                 detail=f"{len(found)} declarations named '{callee}' in '{dotted}'",
+                candidates=tuple(found),
             )
         if len(paths) > 1:
+            cross_file: list[SymbolDeclaration] = []
+            for path in paths:
+                cross_file.extend(
+                    _module_level_declarations(decls_by_file, path, callee)
+                )
             return _CallTarget(
                 None,
                 via="module_qualified",
                 ambiguous=True,
                 detail=f"module '{dotted}' matches {len(paths)} repository files",
+                candidates=tuple(cross_file),
             )
 
     # ``Class.method(...)`` where ``Class`` is declared in the same file.
@@ -1541,6 +1889,7 @@ def _resolve_attribute_call(
                     f"{len(methods)} methods named '{callee}' in "
                     f"'{cls_decl.qualified_name}'"
                 ),
+                candidates=tuple(methods),
             )
     return _CallTarget(None, via="attribute")
 
@@ -1553,8 +1902,13 @@ def _resolve_calls_to_edges(
     repository_id: str,
     import_refs: Optional[list[ImportReference]] = None,
     source_files: Optional[list[SourceFile]] = None,
+    observations: Optional[list[RelationshipObservation]] = None,
 ) -> tuple[list[GraphEdge], list[GraphDiagnostic]]:
     """Resolve extracted call sites into CALLS edges.
+
+    When ``observations`` is supplied, every call site with an established
+    caller is recorded as a :class:`RelationshipObservation`, including
+    unresolved and ambiguous calls that deliberately produce no edge.
 
     Rules:
 
@@ -1600,6 +1954,65 @@ def _resolve_calls_to_edges(
             line=call.start_line,
         )
 
+    def _call_expression(call: CallSite) -> str:
+        callee = call.callee_name
+        if callee.startswith("<expr:") and callee.endswith(">"):
+            return callee[len("<expr:") : -1]
+        if call.receiver and not call.receiver.startswith("<"):
+            return call.receiver
+        return callee
+
+    def _observe(
+        call: CallSite,
+        caller: Optional[SymbolDeclaration],
+        resolution: RelationshipResolution,
+        *,
+        target: Optional[SymbolDeclaration] = None,
+        candidates: tuple[SymbolDeclaration, ...] = (),
+        reason: Optional[str] = None,
+        detail: Optional[str] = None,
+        method: Optional[str] = None,
+    ) -> None:
+        if observations is None or caller is None:
+            return
+        candidate_ids = sorted(
+            {_decl_symbol_id(repository_id, decl) for decl in candidates}
+        )
+        if resolution == RelationshipResolution.AMBIGUOUS and len(candidate_ids) < 2:
+            # The model refuses a one-candidate ambiguity; preserve the fact as
+            # unresolved instead of inventing a confirmed target.
+            resolution = RelationshipResolution.UNRESOLVED
+            reason = reason or "ambiguous_without_candidates"
+        observations.append(
+            RelationshipObservation(
+                repository_id=repository_id,
+                kind="calls",
+                resolution=resolution,
+                source_id=_decl_symbol_id(repository_id, caller),
+                relative_path=call.relative_path,
+                target_expression=_call_expression(call),
+                target_id=(
+                    _decl_symbol_id(repository_id, target)
+                    if resolution == RelationshipResolution.RESOLVED
+                    and target is not None
+                    else None
+                ),
+                candidate_ids=(
+                    candidate_ids
+                    if resolution == RelationshipResolution.AMBIGUOUS
+                    else []
+                ),
+                start_line=call.start_line,
+                end_line=call.end_line,
+                start_column=call.start_column,
+                end_column=call.end_column,
+                source_hash=call.source_hash,
+                reason=reason,
+                detail=detail,
+                resolution_method=method,
+            )
+        )
+
     for call, caller, shadowed, local_shadows in calls_with_caller:
         if caller is None:
             diagnostics.append(
@@ -1621,6 +2034,16 @@ def _resolve_calls_to_edges(
                     "callee name; no CALLS edge created.",
                     call,
                 )
+            )
+            _observe(
+                call,
+                caller,
+                RelationshipResolution.UNRESOLVED,
+                reason="unresolvable_expression",
+                detail=(
+                    "The call target is not a simple name or attribute; static "
+                    "analysis cannot resolve it."
+                ),
             )
             continue
 
@@ -1647,6 +2070,15 @@ def _resolve_calls_to_edges(
                             call,
                         )
                     )
+                    _observe(
+                        call,
+                        caller,
+                        RelationshipResolution.AMBIGUOUS,
+                        candidates=outcome.candidates,
+                        reason="ambiguous_call",
+                        detail=outcome.detail or None,
+                        method=outcome.via,
+                    )
                 else:
                     diagnostics.append(
                         _diag(
@@ -1656,6 +2088,18 @@ def _resolve_calls_to_edges(
                             "resolved; no CALLS edge created.",
                             call,
                         )
+                    )
+                    _observe(
+                        call,
+                        caller,
+                        RelationshipResolution.UNRESOLVED,
+                        reason=(
+                            "shadowed_receiver"
+                            if receiver_shadowed
+                            else "attribute_call_unresolved"
+                        ),
+                        detail=outcome.detail or None,
+                        method=outcome.via or "attribute",
                     )
                 continue
         else:
@@ -1668,6 +2112,16 @@ def _resolve_calls_to_edges(
                         "nested definition); no CALLS edge created.",
                         call,
                     )
+                )
+                _observe(
+                    call,
+                    caller,
+                    RelationshipResolution.UNRESOLVED,
+                    reason="shadowed_binding",
+                    detail=(
+                        f"'{callee}' is bound locally, so the call cannot be "
+                        "statically linked to a declaration."
+                    ),
                 )
                 continue
             outcome = _resolve_same_file_call(callee, caller, decls_by_file)
@@ -1693,6 +2147,15 @@ def _resolve_calls_to_edges(
                             call,
                         )
                     )
+                    _observe(
+                        call,
+                        caller,
+                        RelationshipResolution.AMBIGUOUS,
+                        candidates=outcome.candidates,
+                        reason="ambiguous_call",
+                        detail=outcome.detail or None,
+                        method=outcome.via,
+                    )
                 else:
                     diagnostics.append(
                         _diag(
@@ -1704,9 +2167,24 @@ def _resolve_calls_to_edges(
                             call,
                         )
                     )
+                    _observe(
+                        call,
+                        caller,
+                        RelationshipResolution.UNRESOLVED,
+                        reason="no_visible_target",
+                        detail=outcome.detail or None,
+                        method=outcome.via,
+                    )
                 continue
 
         target = outcome.target
+        _observe(
+            call,
+            caller,
+            RelationshipResolution.RESOLVED,
+            target=target,
+            method=outcome.via,
+        )
         try:
             edge = GraphEdge(
                 id=None,
@@ -2050,6 +2528,7 @@ class RelationshipExtractor:
         unresolved_imports: list[GraphDiagnostic] = []
         unresolved_calls: list[GraphDiagnostic] = []
         diagnostics: list[GraphDiagnostic] = []
+        relationships: list[RelationshipObservation] = []
 
         file_id_by_path = {
             sf.relative_path: compute_file_id(repository_id, sf.relative_path)
@@ -2091,12 +2570,18 @@ class RelationshipExtractor:
 
         # 3. IMPORTS.
         import_refs: list[ImportReference] = []
+        dynamic_import_sites: dict[str, list[tuple]] = {}
         for sf in ordered_files:
             if sf.language.lower() != PYTHON_LANGUAGE:
                 continue
-            refs, import_diags = _extract_imports_from_source(sf)
+            dynamic_sites: list[tuple] = []
+            refs, import_diags = _extract_imports_from_source(
+                sf, dynamic_sink=dynamic_sites
+            )
             import_refs.extend(refs)
             diagnostics.extend(import_diags)
+            if dynamic_sites:
+                dynamic_import_sites[sf.relative_path] = dynamic_sites
 
         declarations_by_file: dict[str, list[SymbolDeclaration]] = {}
         for decl in ordered_declarations:
@@ -2107,9 +2592,20 @@ class RelationshipExtractor:
             declarations_by_file,
             repository_id,
             ordered_files,
+            observations=relationships,
         )
         edges.extend(import_edges)
         unresolved_imports.extend(import_diags)
+
+        # Dynamic imports cannot be resolved statically; record them.
+        for sf in ordered_files:
+            if sf.language.lower() != PYTHON_LANGUAGE:
+                continue
+            raw_calls = dynamic_import_sites.get(sf.relative_path)
+            if raw_calls:
+                relationships.extend(
+                    _dynamic_import_observations(sf, raw_calls, repository_id)
+                )
 
         # 4. CALLS.
         calls_with_caller: list[
@@ -2133,6 +2629,7 @@ class RelationshipExtractor:
             repository_id,
             import_refs=import_refs,
             source_files=ordered_files,
+            observations=relationships,
         )
         edges.extend(calls_edges)
         unresolved_calls.extend(call_diags)
@@ -2146,11 +2643,21 @@ class RelationshipExtractor:
             seen_edge_ids.add(edge.id)
             unique_edges.append(edge)
 
+        # Deduplicate relationship observations by identity.
+        seen_relationship_ids: set[str] = set()
+        unique_relationships: list[RelationshipObservation] = []
+        for relationship in sorted(relationships, key=lambda item: item.id or ""):
+            if relationship.id in seen_relationship_ids:
+                continue
+            seen_relationship_ids.add(relationship.id)
+            unique_relationships.append(relationship)
+
         result = RelationshipExtractionResult(
             edges=unique_edges,
             unresolved_imports=unresolved_imports,
             unresolved_calls=unresolved_calls,
             diagnostics=diagnostics,
+            relationships=unique_relationships,
         )
         result.model_validate()
         return result

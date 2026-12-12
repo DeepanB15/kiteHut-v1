@@ -91,6 +91,23 @@ class ResolutionKind(str, Enum):
     AMBIGUOUS = "ambiguous"
 
 
+class RelationshipResolution(str, Enum):
+    """Certainty state of an observed relationship.
+
+    This refines :class:`ResolutionKind` for relationships that are not (yet)
+    confirmed graph edges.  ``EXTERNAL`` and ``DYNAMIC`` are deliberately
+    distinct from ``UNRESOLVED``: an external dependency is a known fact
+    outside the indexed repository, and a dynamic import/call is a construct
+    static analysis cannot resolve, not a broken local reference.
+    """
+
+    RESOLVED = "resolved"
+    UNRESOLVED = "unresolved"
+    AMBIGUOUS = "ambiguous"
+    EXTERNAL = "external"
+    DYNAMIC = "dynamic"
+
+
 class EvidenceConfidence(str, Enum):
     """Confidence attached to a source-backed graph fact."""
 
@@ -441,6 +458,41 @@ def compute_edge_id(
             "source_id": source,
             "target_id": target,
             "provenance": provenance,
+        }
+    )
+
+
+def compute_relationship_id(
+    repository_id: str,
+    kind: EdgeKind | str,
+    source_id: str,
+    target_expression: str,
+    *,
+    statement_span: Tuple[str, int, int, int, int],
+) -> str:
+    """Compute the deterministic ID of a relationship observation.
+
+    The identity deliberately excludes the resolution state and candidate
+    targets: resolving a relationship later must not create a new record.
+    ``statement_span`` is ``(relative_path, start_line, start_column,
+    end_line, end_column)``.
+    """
+    edge_kind = kind if isinstance(kind, EdgeKind) else EdgeKind(kind)
+    source = _normalize_reference_id(source_id, "source_id")
+    if not isinstance(target_expression, str) or not target_expression.strip():
+        raise ValueError("target_expression must be a non-empty string.")
+    path, start_line, start_column, end_line, end_column = statement_span
+    return "relationship:" + IDENTITY_VERSION + ":" + _identity_digest(
+        {
+            "repository_id": _normalize_repository_id(repository_id),
+            "kind": edge_kind.value,
+            "source_id": source,
+            "target_expression": _nfc(target_expression.strip()),
+            "source_file": normalize_repository_path(path),
+            "start_line": int(start_line),
+            "start_column": int(start_column),
+            "end_line": int(end_line),
+            "end_column": int(end_column),
         }
     )
 
@@ -921,6 +973,182 @@ class GraphEdge(_GraphModel):
         return self
 
 
+class RelationshipObservation(_GraphModel):
+    """A detected relationship and the certainty with which it resolved.
+
+    Unlike :class:`GraphEdge`, an observation does not require a known target.
+    It preserves the original target expression, the source location and the
+    reason for the classification, so unresolved and ambiguous relationships
+    survive graph construction as facts about the analysis rather than as
+    fabricated edges.
+
+    Invariants:
+
+    - ``RESOLVED`` requires exactly one ``target_id`` and no candidates.
+    - ``AMBIGUOUS`` requires at least two ``candidate_ids`` and no ``target_id``.
+    - ``UNRESOLVED``, ``EXTERNAL`` and ``DYNAMIC`` have neither a target nor
+      candidates; ``reason`` explains the classification.
+    """
+
+    id: Optional[str] = None
+    repository_id: str
+    kind: EdgeKind
+    resolution: RelationshipResolution
+    discovery_method: DiscoveryMethod = DiscoveryMethod.EXTRACTED
+    source_id: str
+    relative_path: str
+    target_expression: str
+    target_id: Optional[str] = None
+    candidate_ids: List[str] = Field(default_factory=list)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    start_column: int = Field(ge=1)
+    end_column: int = Field(ge=1)
+    source_hash: str
+    reason: Optional[str] = None
+    detail: Optional[str] = None
+    resolution_method: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("repository_id")
+    @classmethod
+    def _validate_repository_id(cls, value: str) -> str:
+        return _normalize_repository_id(value)
+
+    @field_validator("source_id")
+    @classmethod
+    def _validate_source_id(cls, value: str) -> str:
+        return _normalize_reference_id(value, "source_id")
+
+    @field_validator("relative_path")
+    @classmethod
+    def _validate_relative_path(cls, value: str) -> str:
+        return normalize_repository_path(value)
+
+    @field_validator("target_expression")
+    @classmethod
+    def _validate_target_expression(cls, value: str) -> str:
+        normalized = _nfc(value.strip())
+        if not normalized:
+            raise ValueError("target_expression must not be empty.")
+        return normalized
+
+    @field_validator("target_id")
+    @classmethod
+    def _validate_target_id(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_reference_id(value, "target_id") if value is not None else value
+
+    @field_validator("candidate_ids")
+    @classmethod
+    def _validate_candidates(cls, values: List[str]) -> List[str]:
+        normalized = [
+            _normalize_reference_id(value, "candidate_ids") for value in values
+        ]
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("candidate_ids must not contain duplicates.")
+        return normalized
+
+    @field_validator("source_hash")
+    @classmethod
+    def _validate_source_hash(cls, value: str) -> str:
+        return require_sha256(value, "source_hash")
+
+    @field_validator("reason", "resolution_method")
+    @classmethod
+    def _validate_optional_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = _nfc(value.strip())
+        if not normalized:
+            raise ValueError("reason and resolution_method must not be empty when provided.")
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_certainty_and_identity(self) -> "RelationshipObservation":
+        if self.kind not in (EdgeKind.IMPORTS, EdgeKind.CALLS):
+            raise ValueError(
+                "Relationship observations support only IMPORTS and CALLS kinds."
+            )
+        if self.kind == EdgeKind.CALLS and not _is_symbol_id(self.source_id):
+            raise ValueError("CALLS observations require a canonical symbol source_id.")
+        if self.kind == EdgeKind.IMPORTS and not _is_file_id(self.source_id):
+            raise ValueError("IMPORTS observations require a canonical file source_id.")
+
+        if self.resolution == RelationshipResolution.RESOLVED:
+            if self.target_id is None:
+                raise ValueError("A resolved observation requires target_id.")
+            if self.candidate_ids:
+                raise ValueError("A resolved observation must not list candidates.")
+        elif self.resolution == RelationshipResolution.AMBIGUOUS:
+            if self.target_id is not None:
+                raise ValueError(
+                    "An ambiguous observation must not claim a confirmed target_id."
+                )
+            if len(self.candidate_ids) < 2:
+                raise ValueError(
+                    "An ambiguous observation requires at least two candidates."
+                )
+        else:
+            if self.target_id is not None or self.candidate_ids:
+                raise ValueError(
+                    f"A '{self.resolution.value}' observation must not have a "
+                    "target or candidates."
+                )
+            if not self.reason:
+                raise ValueError(
+                    f"A '{self.resolution.value}' observation requires a reason code."
+                )
+
+        validate_source_span(
+            self.start_line,
+            self.end_line,
+            self.start_column,
+            self.end_column,
+            require_columns=True,
+            required=True,
+        )
+
+        expected = compute_relationship_id(
+            self.repository_id,
+            self.kind,
+            self.source_id,
+            self.target_expression,
+            statement_span=(
+                self.relative_path,
+                self.start_line,
+                self.start_column,
+                self.end_line,
+                self.end_column,
+            ),
+        )
+        if self.id is None:
+            self.id = expected
+        elif self.id != expected:
+            raise ValueError(
+                "RelationshipObservation.id does not match its deterministic identity."
+            )
+        return self
+
+    def to_summary(self) -> Dict[str, Any]:
+        """Stable, JSON-safe record for tools and reports."""
+        return {
+            "relationship_id": self.id,
+            "kind": self.kind.value,
+            "resolution": self.resolution.value,
+            "discovery_method": self.discovery_method.value,
+            "source_id": self.source_id,
+            "path": self.relative_path,
+            "line": self.start_line,
+            "end_line": self.end_line,
+            "target_expression": self.target_expression,
+            "target_id": self.target_id,
+            "candidate_ids": list(self.candidate_ids),
+            "reason": self.reason,
+            "detail": self.detail,
+            "resolution_method": self.resolution_method,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Graph container and build/validation reports
 # ---------------------------------------------------------------------------
@@ -934,6 +1162,10 @@ class CodeGraph(_GraphModel):
     files: List[FileNode] = Field(default_factory=list)
     symbols: List[SymbolNode] = Field(default_factory=list)
     edges: List[GraphEdge] = Field(default_factory=list)
+    #: Certainty-aware records for every detected import/call relationship,
+    #: including those that never became edges.  Optional on load so artifacts
+    #: written before this field existed remain readable.
+    relationships: List[RelationshipObservation] = Field(default_factory=list)
     source_digest: Optional[str] = None
 
     @field_validator("source_digest")
@@ -951,7 +1183,7 @@ class CodeGraph(_GraphModel):
             )
 
         repository_id = self.repository.repository_id
-        for collection_name in ("files", "symbols", "edges"):
+        for collection_name in ("files", "symbols", "edges", "relationships"):
             for entity in getattr(self, collection_name):
                 if entity.repository_id != repository_id:
                     raise ValueError(
@@ -960,7 +1192,13 @@ class CodeGraph(_GraphModel):
                     )
 
         seen_ids: set[str] = set()
-        for entity in [self.repository, *self.files, *self.symbols, *self.edges]:
+        for entity in [
+            self.repository,
+            *self.files,
+            *self.symbols,
+            *self.edges,
+            *self.relationships,
+        ]:
             if entity.id in seen_ids:
                 raise ValueError(f"Duplicate graph entity ID: '{entity.id}'")
             seen_ids.add(entity.id)
@@ -1335,6 +1573,7 @@ __all__ = [
     "SymbolKind",
     "EdgeKind",
     "ResolutionKind",
+    "RelationshipResolution",
     "EvidenceConfidence",
     "ProvenanceKind",
     "GraphBuildStatus",
@@ -1344,6 +1583,7 @@ __all__ = [
     "FileNode",
     "SymbolNode",
     "GraphEdge",
+    "RelationshipObservation",
     "CodeGraph",
     "GraphBuildResult",
     "GraphValidationResult",
@@ -1361,5 +1601,6 @@ __all__ = [
     "compute_file_id",
     "compute_symbol_id",
     "compute_edge_id",
+    "compute_relationship_id",
     "validate_source_span",
 ]

@@ -49,6 +49,8 @@ from app.code_graph.models import (
     CodeGraph,
     EdgeKind,
     GraphEdge,
+    RelationshipObservation,
+    RelationshipResolution,
     ResolutionKind,
 )
 
@@ -101,6 +103,10 @@ class TraversalResult:
     paths: Optional[List[List[str]]] = field(default=None)
     unresolved_edges: List[TraversedEdge] = field(default_factory=list)
     ambiguous_edges: List[TraversedEdge] = field(default_factory=list)
+    #: Relationship records anchored at visited nodes that have no confirmed
+    #: destination.  They are context, never traversal steps.
+    unresolved_relationships: List[RelationshipObservation] = field(default_factory=list)
+    ambiguous_relationships: List[RelationshipObservation] = field(default_factory=list)
     traversal_depth: int = 0
     truncated: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -397,6 +403,44 @@ def traverse(
     result.traversed_edges = sorted(traversed_edges, key=_edge_sort_key)
     result.unresolved_edges = sorted(unresolved_edges, key=_edge_sort_key)
     result.ambiguous_edges = sorted(ambiguous_edges, key=_edge_sort_key)
+    # Relationship records for visited nodes.  An unresolved or ambiguous
+    # relationship has no confirmed destination, so it is returned as a
+    # record and never used to expand the frontier.
+    visited_set = set(visited_nodes)
+    relationship_records = [
+        relationship
+        for relationship in getattr(graph, "relationships", [])
+        if relationship.source_id in visited_set
+    ]
+    result.ambiguous_relationships = sorted(
+        (
+            relationship
+            for relationship in relationship_records
+            if relationship.resolution == RelationshipResolution.AMBIGUOUS
+        ),
+        key=lambda relationship: (relationship.start_line, relationship.id or ""),
+    )
+    if include_unresolved:
+        result.unresolved_relationships = sorted(
+            (
+                relationship
+                for relationship in relationship_records
+                if relationship.resolution
+                in (
+                    RelationshipResolution.UNRESOLVED,
+                    RelationshipResolution.EXTERNAL,
+                    RelationshipResolution.DYNAMIC,
+                )
+            ),
+            key=lambda relationship: (relationship.start_line, relationship.id or ""),
+        )
+    metadata["unresolved_relationship_count"] = len(
+        result.unresolved_relationships
+    )
+    metadata["ambiguous_relationship_count"] = len(
+        result.ambiguous_relationships
+    )
+
     result.traversal_depth = traversal_depth
     result.truncated = truncated
     if include_paths:

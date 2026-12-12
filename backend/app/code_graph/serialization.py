@@ -78,6 +78,9 @@ def _ordered_dump(graph: CodeGraph) -> Dict[str, Any]:
         ),
     )
     data["edges"] = sorted(data["edges"], key=lambda e: e["id"])
+    data["relationships"] = sorted(
+        data.get("relationships", []), key=lambda r: r["id"]
+    )
     return data
 
 

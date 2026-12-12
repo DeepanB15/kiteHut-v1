@@ -199,6 +199,7 @@ class CodeGraphBuilder:
                 declarations,
                 relationship.edges,
                 source_digest,
+                relationship.relationships,
             )
         except ValueError as exc:
             return GraphBuildResult(
@@ -336,6 +337,7 @@ class CodeGraphBuilder:
         declarations: list[SymbolDeclaration],
         edges: list[GraphEdge],
         source_digest: Optional[str],
+        relationships: Optional[list] = None,
     ) -> CodeGraph:
         repository_id = repository.repository_id
 
@@ -419,11 +421,16 @@ class CodeGraphBuilder:
             ordered_edges.append(edge)
         ordered_edges.sort(key=lambda edge: edge.id)
 
+        ordered_relationships = sorted(
+            relationships or [], key=lambda item: item.id or ""
+        )
+
         return CodeGraph(
             repository=repository,
             files=list(file_nodes),
             symbols=symbol_nodes,
             edges=ordered_edges,
+            relationships=ordered_relationships,
             source_digest=source_digest,
         )
 

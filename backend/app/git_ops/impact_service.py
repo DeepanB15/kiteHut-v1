@@ -1210,6 +1210,56 @@ class ImpactWorkflow:
         unconfirmed_impacts = [
             record.to_dict() for record in ranking.unconfirmed_impacts
         ]
+
+        # Relationships at changed files that could not be classified as
+        # confirmed dependencies.  These are reported separately so an
+        # unresolved or ambiguous relationship never reads as a known path.
+        changed_paths_for_unknown = {record["path"] for record in mapped_changes}
+        unknown_impacts: List[Dict[str, Any]] = []
+        seen_unknown: set = set()
+        for relationship in getattr(graph, "relationships", []):
+            # ``external`` is a known dependency outside the graph, not an
+            # unknown local impact; only genuinely uncertain states count.
+            if relationship.resolution.value in ("resolved", "external"):
+                continue
+            if relationship.relative_path not in changed_paths_for_unknown:
+                continue
+            if relationship.id in seen_unknown:
+                continue
+            seen_unknown.add(relationship.id)
+            unknown_impacts.append(
+                {
+                    **relationship.to_summary(),
+                    "candidate_symbols": [
+                        {
+                            "qualified_name": symbol.qualified_name,
+                            "path": symbol.relative_path,
+                            "start_line": symbol.start_line,
+                        }
+                        for symbol in (
+                            symbol
+                            for symbol in graph.symbols
+                            if symbol.id in relationship.candidate_ids
+                        )
+                    ],
+                }
+            )
+        unknown_impacts.sort(
+            key=lambda record: (
+                record["path"],
+                record["line"],
+                record["kind"],
+                record["relationship_id"] or "",
+            )
+        )
+        unknown_impacts_truncated = len(unknown_impacts) > options.max_results
+        unknown_impacts = unknown_impacts[: options.max_results]
+        # The report's top-level shape is a frozen contract; uncertain
+        # relationships live in the additive ``graph`` section.
+        graph_info = dict(graph_info)
+        graph_info["unknown_impact_count"] = len(unknown_impacts)
+        graph_info["unknown_impacts_truncated"] = unknown_impacts_truncated
+        graph_info["unknown_impacts"] = unknown_impacts
         top_tier = (
             ranking.ranked_impacts[0].priority_tier.value
             if ranking.ranked_impacts
@@ -1249,6 +1299,7 @@ class ImpactWorkflow:
             "unmapped_change_count": len(impact.unmapped_changes),
             "ranked_impact_count": len(ranked_impacts),
             "unconfirmed_impact_count": len(unconfirmed_impacts),
+            "unknown_impact_count": len(unknown_impacts),
             "file_level_only_impact_count": file_level_only_impact_count,
             "symbol_level_file_count": symbol_mapping["symbol_level_file_count"],
             "file_level_only_file_count": symbol_mapping["file_level_only_file_count"],
@@ -1355,6 +1406,15 @@ class ImpactWorkflow:
                         "read, so the changeset may be incomplete."
                     ]
                     if detection_degraded
+                    else []
+                ),
+                *(
+                    [
+                        f"{len(unknown_impacts)} uncertain relationship(s) were "
+                        "detected at changed files. They are reported as unknown "
+                        "impacts and never as confirmed dependency paths."
+                    ]
+                    if unknown_impacts
                     else []
                 ),
             ]

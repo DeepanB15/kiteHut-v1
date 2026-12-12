@@ -184,7 +184,8 @@ def test_mcp_traverse_direct_is_structured_and_read_only(analyzed):
 
     assert set(data) == {
         "start_node_id", "visited_nodes", "traversed_edges", "unresolved_edges",
-        "ambiguous_edges", "paths", "traversal_depth", "truncated", "metadata",
+        "ambiguous_edges", "unresolved_relationships", "ambiguous_relationships",
+        "paths", "traversal_depth", "truncated", "metadata",
     }
     assert data["start_node_id"] == start and start in data["visited_nodes"]
     assert data["paths"] == [] and data["unresolved_edges"] == [] and data["ambiguous_edges"] == []

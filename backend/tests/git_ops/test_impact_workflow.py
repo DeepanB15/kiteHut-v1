@@ -599,3 +599,32 @@ def test_base_comparison_ignores_working_tree_edits(repo_factory):
     assert changed_symbol_names(payload) == []
     mapping = payload["symbol_mapping"]["files"][0]
     assert mapping["precision"] == "file_level_only"
+
+
+def test_unknown_relationships_at_changed_files_are_reported(repo_factory):
+    """Uncertain relationships at changed files are unknown impacts, not paths."""
+    repo = repo_factory(
+        {
+            "core.py": CORE,
+            "broken.py": "def call():\n    return missing_helper()\n",
+        }
+    )
+    repo.write(
+        "broken.py",
+        "import requests\n\n\ndef call():\n    return missing_helper(1)\n",
+    )
+
+    payload = report(repo)
+
+    graph = payload["graph"]
+    assert graph["unknown_impact_count"] >= 1
+    assert graph["unknown_impacts_truncated"] is False
+    records = graph["unknown_impacts"]
+    assert all(record["resolution"] != "resolved" for record in records)
+    assert all(record["path"] == "broken.py" for record in records)
+    assert any(
+        record["target_expression"] == "missing_helper" for record in records
+    )
+    # The frozen top-level shape is unchanged.
+    assert "unknown_impacts" not in payload
+    assert payload["summary"]["unknown_impact_count"] == len(records)

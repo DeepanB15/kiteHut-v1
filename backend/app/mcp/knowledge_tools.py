@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from app.code_graph.discovery import DEFAULT_MAX_FILES
+from app.code_graph.models import EdgeKind, RelationshipResolution
 from app.code_graph.queries import find_symbols
 from app.knowledge import (
     KiteHutError,
@@ -103,6 +104,20 @@ class KnowledgeTools:
             return {"query": query, "total": len(ordered), "symbols": [_sym_dict(s) for s in ordered[:n]]}
         return self._guard(run)
 
+    @staticmethod
+    def _expression_name(expression: str) -> str:
+        """Trailing name of a call expression (``self.charge`` -> ``charge``)."""
+        return expression.rsplit(".", 1)[-1].strip()
+
+    def _candidate_symbols(self, idx, relationship) -> List[Dict[str, Any]]:
+        found = [
+            idx.symbols_by_id[candidate]
+            for candidate in relationship.candidate_ids
+            if candidate in idx.symbols_by_id
+        ]
+        found.sort(key=lambda s: (s.relative_path, s.start_line, s.qualified_name))
+        return [_sym_dict(s) for s in found[:10]]
+
     def _relation(self, symbol: str, key: str, depth: Optional[int]) -> Dict[str, Any]:
         def run():
             graph = load_graph(self.root)
@@ -126,8 +141,96 @@ class KnowledgeTools:
                             related.append({**_sym_dict(other), "depth": level})
                 frontier = nxt
             related.sort(key=lambda d: (d["depth"], d["path"], d["start_line"]))
-            return {"symbol": _sym_dict(sym), key: related[:MAX_RESULTS], "total": len(related),
-                    "note": "Only conservatively resolved calls are listed; unresolved calls are not guessed."}
+
+            # Certainty-aware records: a candidate reachable only through an
+            # ambiguous or unresolved call is never reported as a caller.
+            records = getattr(graph, "relationships", [])
+            potential: List[Dict[str, Any]] = []
+            unresolved_refs: List[Dict[str, Any]] = []
+            for relationship in records:
+                if relationship.kind != EdgeKind.CALLS:
+                    continue
+                source = idx.symbols_by_id.get(relationship.source_id)
+                if source is None:
+                    continue
+                record = {
+                    **_sym_dict(source),
+                    "line": relationship.start_line,
+                    "target_expression": relationship.target_expression,
+                    "resolution": relationship.resolution.value,
+                    "reason": relationship.reason,
+                    "detail": relationship.detail,
+                    "relationship_id": relationship.id,
+                }
+                if key == "callers":
+                    if (
+                        relationship.resolution == RelationshipResolution.AMBIGUOUS
+                        and sym.id in relationship.candidate_ids
+                    ):
+                        potential.append(
+                            {
+                                **record,
+                                "candidate_targets": self._candidate_symbols(
+                                    idx, relationship
+                                ),
+                            }
+                        )
+                    elif (
+                        relationship.resolution == RelationshipResolution.UNRESOLVED
+                        and self._expression_name(
+                            relationship.target_expression
+                        )
+                        == sym.name
+                    ):
+                        unresolved_refs.append(
+                            {**record, "matched_by": "callee_name"}
+                        )
+                else:
+                    if relationship.source_id != sym.id:
+                        continue
+                    if relationship.resolution == RelationshipResolution.AMBIGUOUS:
+                        potential.append(
+                            {
+                                **record,
+                                "candidate_targets": self._candidate_symbols(
+                                    idx, relationship
+                                ),
+                            }
+                        )
+                    elif (
+                        relationship.resolution == RelationshipResolution.UNRESOLVED
+                    ):
+                        unresolved_refs.append(record)
+
+            def _sort(records_to_sort):
+                return sorted(
+                    records_to_sort,
+                    key=lambda d: (d["path"], d["line"], d["relationship_id"] or ""),
+                )[:MAX_RESULTS]
+
+            payload: Dict[str, Any] = {
+                "symbol": _sym_dict(sym),
+                key: related[:MAX_RESULTS],
+                "total": len(related),
+                "certainty": {
+                    "confirmed": len(related),
+                    "potential": len(potential),
+                    "unresolved": len(unresolved_refs),
+                },
+                "note": (
+                    "Confirmed callers/callees come from resolved edges only. "
+                    "Potential entries are ambiguous call sites whose candidate "
+                    "targets include this symbol. Unresolved entries are call "
+                    "sites with no statically identified target."
+                ),
+            }
+            if key == "callers":
+                payload["potential_callers"] = _sort(potential)
+                payload["unresolved_call_references"] = _sort(unresolved_refs)
+            else:
+                payload["potential_callees"] = _sort(potential)
+                payload["unresolved_callees"] = _sort(unresolved_refs)
+            return payload
         return self._guard(run)
 
     def find_callers(self, symbol: str, depth: Optional[int] = None) -> Dict[str, Any]:
@@ -153,7 +256,48 @@ class KnowledgeTools:
                 res["imports"] = out[:MAX_RESULTS]
             if want in ("imported_by", "both"):
                 res["imported_by"] = inc[:MAX_RESULTS]
-            res["note"] = "Resolved in-repository imports only; third-party and unresolved imports are not listed."
+            records = [
+                relationship
+                for relationship in getattr(graph, "relationships", [])
+                if relationship.kind == EdgeKind.IMPORTS
+                and relationship.relative_path == rel
+                and relationship.resolution != RelationshipResolution.RESOLVED
+            ]
+            records.sort(
+                key=lambda r: (r.start_line, r.id or "")
+            )
+            res["external_imports"] = [
+                {
+                    "target_expression": r.target_expression,
+                    "line": r.start_line,
+                    "reason": r.reason,
+                }
+                for r in records
+                if r.resolution == RelationshipResolution.EXTERNAL
+            ][:MAX_RESULTS]
+            res["uncertain_imports"] = [
+                {
+                    "target_expression": r.target_expression,
+                    "line": r.start_line,
+                    "resolution": r.resolution.value,
+                    "reason": r.reason,
+                    "detail": r.detail,
+                    "candidate_paths": [
+                        idx.files_by_id[cid].relative_path
+                        for cid in r.candidate_ids
+                        if cid in idx.files_by_id
+                    ],
+                    "relationship_id": r.id,
+                }
+                for r in records
+                if r.resolution != RelationshipResolution.EXTERNAL
+            ][:MAX_RESULTS]
+            res["note"] = (
+                "imports/imported_by list resolved in-repository imports only. "
+                "external_imports are known dependencies outside the indexed "
+                "repository; uncertain_imports are unresolved, ambiguous or "
+                "dynamic targets and are never treated as confirmed."
+            )
             return res
         return self._guard(run)
 
@@ -369,6 +513,14 @@ class KnowledgeTools:
                     ],
                     "ambiguous_edges": [
                         _edge_summary(edge) for edge in result.ambiguous_edges
+                    ],
+                    "unresolved_relationships": [
+                        relationship.to_summary()
+                        for relationship in result.unresolved_relationships
+                    ],
+                    "ambiguous_relationships": [
+                        relationship.to_summary()
+                        for relationship in result.ambiguous_relationships
                     ],
                     "paths": list(result.paths or []) if include_paths else [],
                     "traversal_depth": result.traversal_depth,
